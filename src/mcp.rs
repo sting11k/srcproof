@@ -599,7 +599,8 @@ pub fn handle_jsonrpc(req: &Value) -> Option<Value> {
                 "result": {
                     "protocolVersion": proto,
                     "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "srcproof", "version": "0.1.0" }
+                    "serverInfo": { "name": "srcproof", "version": env!("CARGO_PKG_VERSION") },
+                    "instructions": "Deterministic System-1 code intelligence & verification engine (Rust, zero JVM/Node/WASM). On non-trivial code exploration, git diff review, architecture/guard/transaction parity audit, or security tracing, load and call srcproof tools BEFORE multi-step Bash grep/git-diff loops: (1) `srcproof_review_pack` for read-only git diff review (surfaces service-level auth guards, 3-hop transitive @Transactional swallowed exceptions, test seam gaps, SQL migrations); (2) `srcproof_explore` (`mode='semantic'` or `'hybrid'` for natural-language/business-concept queries or `file`+`line` sibling parity; `mode='find'`/`'overview'`/`'access'` for symbols/routes/fields); (3) `srcproof_read` (1.9ms outlines, CFG Flow Maps, `mode='compare'` for GUARD_ASYMMETRY/TX_ASYMMETRY, `git_ref` historical reads); (4) `srcproof_taint` (inter-procedural SQLi/SSRF/path/XSS), `srcproof_slice`/`srcproof_chop`, `srcproof_preflight_pack`, `srcproof_cross_repo`, `srcproof_gate`. Treat tool output as deterministic System-1 facts to inspect and verify, never as final approval."
                 }
             }))
         }

@@ -1,6 +1,6 @@
 ---
 name: system1-evidence
-description: "Uses srcproof System-1 packs and idempotent verification to gather structural facts, program slices, mock-aware test proofs, and compacted check receipts without wasting context tokens. Use when MCP `srcproof` is available and a task involves multi-file changes, security/taint hunting, architecture/parity audits, root-cause tracing, pre-handback verification, independent Review, cross-repo API contracts, or post-merge integration checks."
+description: "Turn-1 System-1 routing for MCP `srcproof` (+ optional `semble`): BEFORE running Bash grep/git-diff sweeps on any non-trivial codebase task, read this skill and load `mcp__srcproof__*` via `ToolSearch` (`srcproof_review_pack` for git diff review, `srcproof_explore` mode='semantic'|'hybrid'|'find' for business-concept or symbol discovery, `srcproof_read` for outlines/CFG Flow Maps/mode='compare' guard & @Transactional parity, `srcproof_taint` for security taint, `srcproof_preflight_pack`/`srcproof_evidence_pack`/`srcproof_gate`). Use for multi-file exploration, parity audits, security hunting, root-cause slicing, pre-handback verification, independent Review, or cross-repo API contracts."
 ---
 
 # System 1 evidence with srcproof
