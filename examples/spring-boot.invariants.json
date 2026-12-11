@@ -1,0 +1,36 @@
+{
+  "invariants": [
+    {
+      "id": "no-common-to-feature-modules",
+      "kind": "forbid_dependency",
+      "severity": "error",
+      "from": "common/**",
+      "to": "**/modules/**",
+      "transitive": true,
+      "message": "Shared common layer must never depend on feature modules (direct or transitive)"
+    },
+    {
+      "id": "admin-routes-require-auth",
+      "kind": "require_guard",
+      "severity": "error",
+      "route_prefix": "/api/admin/",
+      "guard_pattern": "PermissionRequired|PreAuthorize|Secured|RolesAllowed|Access|Permission|Guard|interceptor:",
+      "message": "Every /api/admin/** endpoint must have a controller guard, SecurityFilterChain/WebMvc interceptor rule, or 1-3 hop service-layer guard"
+    },
+    {
+      "id": "no-cycles-in-domain",
+      "kind": "forbid_cycles",
+      "severity": "warn",
+      "scope": "**/modules/**",
+      "message": "Avoid circular import cycles inside business modules"
+    },
+    {
+      "id": "max-fan-in-guardrail",
+      "kind": "max_fan_in",
+      "severity": "warn",
+      "scope": "**/modules/**",
+      "threshold": 60,
+      "message": "High fan-in hotspot (>60 production callers) — review blast radius carefully"
+    }
+  ]
+}

@@ -1,0 +1,76 @@
+[package]
+name = "srcproof"
+version = "0.1.0"
+edition = "2024"
+description = "Agent-Native Program Slicing, Architectural Fact Engine, Smart Reader & Deterministic Sentinel Gate in a single Rust binary"
+license = "MIT"
+repository = "https://github.com/sting11k/srcproof"
+readme = "README.md"
+keywords = ["code-intelligence", "program-slicing", "mcp", "ai-agents", "static-analysis"]
+categories = ["command-line-utilities", "development-tools"]
+
+[[bin]]
+name = "srcproof"
+path = "src/main.rs"
+
+[dependencies]
+# Core runtime, parallelism, hashing, walking
+anyhow = "1"
+blake3 = "1.8"
+dirs = "6"
+ignore = "0.4"
+rayon = "1.10"
+regex = "1"
+rustc-hash = "2.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Embedded relational fact store (SQLite bundled)
+rusqlite = { version = "0.44", features = ["bundled"] }
+
+# Embedded compiled Datalog fixpoint engine
+ascent = "0.8"
+
+# Pure-Rust in-process Git (zero subprocess spawn on hot path)
+gix = { version = "0.91", default-features = false, features = ["sha1", "parallel", "status", "dirwalk", "revision", "blob-diff", "index"] }
+
+# Native JVM bytecode parser (zero JVM needed)
+cafebabe = "0.9"
+
+# Real SQL AST parser (PostgreSQL/MySQL/Generic)
+sqlparser = "0.64"
+
+# Native VoidZero Oxc for TypeScript / JavaScript / Vue 3 <script>
+oxc_allocator = "0.162"
+oxc_ast = "0.162"
+oxc_parser = "0.162"
+oxc_resolver = "11.25"
+oxc_span = "0.162"
+
+# Native Tree-sitter C grammars (zero WASM)
+tree-sitter = "0.25"
+tree-sitter-c = "0.24"
+tree-sitter-c-sharp = "0.24"
+tree-sitter-cpp = "0.23"
+tree-sitter-go = "0.25"
+tree-sitter-java = "0.23"
+tree-sitter-kotlin-ng = "1.1"
+tree-sitter-php = "0.25"
+tree-sitter-python = "0.25"
+tree-sitter-ruby = "0.23"
+tree-sitter-rust = "0.24"
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(not(windows))'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

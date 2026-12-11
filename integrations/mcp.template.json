@@ -1,0 +1,11 @@
+{
+  "_comment": "Zero-secret MCP config template. Replace <SRCPROOF_BIN> with the absolute path to your built `srcproof` binary (e.g. /path/to/srcproof/target/release/srcproof).",
+  "mcpServers": {
+    "srcproof": {
+      "type": "stdio",
+      "command": "<SRCPROOF_BIN>",
+      "args": ["mcp"],
+      "env": {}
+    }
+  }
+}
