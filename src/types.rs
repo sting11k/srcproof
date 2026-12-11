@@ -301,6 +301,18 @@ pub struct CacheStats {
     pub elapsed_ms: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct IndexedSymbolEntry {
+    pub sym_idx: usize,
+    pub name_lower: String,
+    pub qn_lower: String,
+    pub name_norm: String,
+    pub qn_norm: String,
+    pub route_lower: Option<String>,
+    pub fan_in: usize,
+    pub is_test: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProjectGraph {
     pub root: String,
@@ -321,6 +333,8 @@ pub struct ProjectGraph {
     pub http_client_calls: Vec<HttpClientCall>,
     #[serde(skip)]
     pub method_hints: Vec<MethodBoundaryHint>,
+    #[serde(skip)]
+    pub search_index: std::sync::Arc<std::sync::OnceLock<Vec<IndexedSymbolEntry>>>,
 }
 
 impl ProjectGraph {

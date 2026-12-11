@@ -1721,3 +1721,148 @@ public class ReportControllerBigIT {
         "expected grouped test callers in compact symbol-context:\n{sc_txt}"
     );
 }
+
+// =========================================================================
+// TEST 10: Taint Precision (Map.of SQL, replaceAll allowlist, InputStream overload,
+//          Real SSRF via URI.create), Rust CFG Flow Map, and CLI --version / positional args
+// =========================================================================
+#[test]
+fn test_taint_precision_ssrf_rust_cfg_and_cli_ergonomics() {
+    let repo = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+
+    // 1. CLI --version & -V must exit 0 cleanly
+    for flag in ["--version", "-V", "version"] {
+        let ver = Command::new(srcproof_bin()).arg(flag).output().unwrap();
+        assert!(ver.status.success(), "{flag} failed: {:?}", ver);
+        assert!(
+            String::from_utf8_lossy(&ver.stdout).contains("srcproof 0.1.0"),
+            "unexpected version output for {flag}: {}",
+            String::from_utf8_lossy(&ver.stdout)
+        );
+    }
+
+    // 2. Rust CFG Flow Map with if_expression, match_expression, for_expression, return_expression
+    write_rel(
+        repo.path(),
+        "src/lib.rs",
+        r#"pub fn classify(items: &[i32], threshold: i32) -> &'static str {
+    let mut total = 0;
+    for &x in items {
+        if x < 0 {
+            return "neg";
+        }
+        total += x;
+    }
+    let label = match total {
+        0 => "zero",
+        n if n > threshold => "high",
+        _ => "ok",
+    };
+    label
+}
+"#,
+    );
+
+    // 3. Java taint precision suite:
+    //    - Safe Map.of catalog SQL lookup (MUST NOT flag SQLi)
+    //    - Safe replaceAll allowlist path build (MUST NOT flag path_traversal)
+    //    - Safe InputStream upload overload (MUST NOT flow into File overload)
+    //    - Real dynamic URI.create(url.trim()) SSRF from KafkaListener (MUST flag ssrf_dynamic_url!)
+    write_rel(
+        repo.path(),
+        "src/main/java/demo/SearchCatalog.java",
+        r#"package demo;
+import java.util.Map;
+import org.springframework.web.bind.annotation.*;
+@RestController
+public class SearchCatalog {
+    static final Map<String, CatalogDef> CATALOGS = Map.of("A", new CatalogDef("users", "name"));
+    record CatalogDef(String table, String labelColumn) {}
+    @GetMapping("/api/search")
+    public Object options(@RequestParam String code) {
+        CatalogDef catalog = CATALOGS.get(code);
+        String where = "TRUE";
+        return jdbc.query("SELECT id, " + catalog.labelColumn + " FROM " + catalog.table + " WHERE " + where);
+    }
+}
+"#,
+    );
+    write_rel(
+        repo.path(),
+        "src/main/java/demo/DocRenderer.java",
+        r#"package demo;
+import java.io.*;
+import org.springframework.web.bind.annotation.*;
+@RestController
+public class DocRenderer {
+    @PostMapping("/api/render")
+    public void render(MultipartFile file) throws Exception {
+        InputStream in = file.getInputStream();
+        compile(in);
+    }
+    public Object compile(InputStream in) { return in; }
+    public Object compile(String absolutePath) {
+        return new File(absolutePath);
+    }
+}
+"#,
+    );
+    write_rel(
+        repo.path(),
+        "src/main/java/demo/WorkerListener.java",
+        r#"package demo;
+import java.net.URI;
+import java.nio.file.Path;
+public class WorkerListener {
+    @KafkaListener(topics = "certs")
+    public void consume(String traceId, String certUrl) {
+        backupCertificate(traceId, certUrl);
+    }
+    private void backupCertificate(String traceId, String certUrl) {
+        String safeTrace = traceId.replaceAll("[^a-zA-Z0-9_-]", "_");
+        Path dir = Path.of("/tmp/backup").resolve(safeTrace);
+        URI parsedOnly = URI.create(traceId);
+        var req = java.net.http.HttpRequest.newBuilder(URI.create(certUrl.trim())).GET().build();
+    }
+}
+"#,
+    );
+
+    let r = repo.path().to_str().unwrap();
+
+    // Test positional CLI target + Rust CFG Flow Map accuracy
+    let rd = run_srcproof_json(
+        cache.path(),
+        &["read", "src/lib.rs:classify", "--root", r, "--flow-map"],
+    );
+    let shape = &rd["sections"][0]["flow_map"]["shape"];
+    assert!(
+        shape["decisions"].as_u64().unwrap_or(0) >= 2,
+        "Rust if + match must produce >=2 decisions in CFG Flow Map: {shape}"
+    );
+    assert!(
+        shape["loops"].as_u64().unwrap_or(0) >= 1,
+        "Rust for loop must produce >=1 loop in CFG Flow Map: {shape}"
+    );
+    assert!(
+        shape["returns"].as_u64().unwrap_or(0) >= 1,
+        "Rust return must produce >=1 return in CFG Flow Map: {shape}"
+    );
+
+    // Test Taint precision: 0 false positives (Map.of SQL, replaceAll path, InputStream overload) + 1 real SSRF!
+    let taint = run_srcproof_json(cache.path(), &["taint", "--root", r]);
+    let findings = taint["findings"].as_array().unwrap();
+    assert!(
+        !findings.iter().any(|f| f["sink_kind"] == "sql_injection"),
+        "Map.of constant catalog SQL should NOT be flagged as SQLi: {findings:?}"
+    );
+    assert!(
+        !findings.iter().any(|f| f["sink_kind"] == "path_traversal"),
+        "replaceAll allowlist & InputStream overload should NOT be flagged as path_traversal: {findings:?}"
+    );
+    assert!(
+        findings.iter().any(|f| f["sink_kind"] == "ssrf_dynamic_url" && f["sink_code"].as_str().unwrap_or("").contains("URI.create")),
+        "Dynamic URI.create(certUrl.trim()) from @KafkaListener MUST be caught as ssrf_dynamic_url: {findings:?}"
+    );
+}

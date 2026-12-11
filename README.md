@@ -65,15 +65,16 @@ See [integrations/mcp.template.json](integrations/mcp.template.json), [integrati
 ### CLI Examples
 
 ```bash
-# Token-aware directory overview & fuzzy symbol discovery
+# Check version & orient in a repository
+srcproof --version
 srcproof explore --root . --mode overview --depth 2 --compact
-srcproof explore --root . --query send_back_endorsment --compact
+srcproof explore send_back_endorsment --root . --compact
 
 # Smart outline, hard-budgeted batch read + CFG Flow Map, historical git_ref, or 2-target compare
-srcproof read --root . --targets "src/OrderController.java" --compact
-srcproof read --root . --targets "src/OrderController.java:approve,reject" --flow-map --budget-tokens 1200 --compact
-srcproof read --root . --targets "src/OrderController.java:approve" --git-ref HEAD~1 --flow-map --compact
-srcproof read --root . --mode compare --targets "src/OrderController.java:approve,reject" --compact
+srcproof read src/OrderController.java --root . --compact
+srcproof read src/OrderController.java:approve,reject --root . --flow-map --budget-tokens 1200 --compact
+srcproof read src/OrderController.java:approve --root . --git-ref HEAD~1 --flow-map --compact
+srcproof read src/OrderController.java:approve,reject --root . --mode compare --compact
 
 # Inter-procedural Datalog taint & architectural policy evaluation
 srcproof taint --root . --compact
@@ -95,13 +96,13 @@ Measured on a real production 3,815-file Spring Boot Java backend + 917-file Vue
 
 | Operation | Latency | Notes |
 |---|---:|---|
-| Cold index (3,815 Java files / 917 TS+Vue files) | **1.6–2.3 s / 195 ms** | Zero JVM, zero WASM, `mimalloc` + `rayon` |
-| Warm `status` / `explore overview` (917f) | **16 ms / 15 ms** | Git fast-path + in-memory LRU |
-| `read` outline / historical `git_ref` / `compare` | **21 ms / 24 ms / 31 ms** | Pure-Rust `gix` blob + AST/CFG |
-| `read` batch 3 methods + Flow Map (`budget=1800`) | **37 ms** | **~1,919 tokens** vs ~38,510 raw (**-95.0%**) |
-| 8-hop `chop` across 4 files / `taint` (3,815f) | **50 ms / 70 ms** | HRB 2-pass PDG / compiled `ascent!` Datalog |
-| Cross-repo FE ↔ BE (246 calls × 732 routes) | **38 ms** | Links routes, guards, and breaking changes |
-| `review_pack` (9-file diff / 708-file merge) | **167 ms / 439 ms** | Diff manifest, semantic diff, seams, SQL, taint |
+| Cold index (3,815 Java files / 917 TS+Vue files) | **1.7 s / 154 ms** | Zero JVM, zero WASM, `mimalloc` + `rayon` |
+| Warm `status` / `explore overview` (917f) / `explore find` (3,815f) | **16 ms / 15 ms / 21 ms** | Git fast-path + in-memory LRU + `OnceLock` search index |
+| `read` outline / historical `git_ref` / `compare` | **16 ms / 26 ms / 29 ms** | Pure-Rust `gix` blob + AST/CFG (Java, TS/Vue, Rust, ...) |
+| `read` batch 3 methods + Flow Map (`budget=1800`) | **27 ms** | **~1,921 tokens** vs ~38,510 raw (**-95.0%**) |
+| 8-hop `chop` across 4 files / `taint` (3,815f) / `gate` | **37 ms / 62 ms / 16 ms** | HRB 2-pass PDG / compiled `ascent!` Datalog / BLAKE3 ledger |
+| Cross-repo FE ↔ BE (246 calls × 732 routes) | **27 ms** | Links routes, guards, and breaking changes |
+| `review_pack` (9-file diff / 708-file merge) | **167 ms / 308 ms** | Diff manifest, semantic diff, seams, SQL, taint |
 
 ### Agent A/B Results (Claude Sonnet, `--permission-mode plan`, read-only)
 

@@ -68,6 +68,7 @@ Commands:
 
 Global Flags:
   --compact       Render token-budgeted LLM text format instead of JSON
+  --version, -V   Print version and exit
 "#;
 
 fn main() {
@@ -85,8 +86,13 @@ fn main() {
         print!("{USAGE}");
         return;
     }
+    if matches!(cmd, "version" | "--version" | "-V") {
+        println!("srcproof {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
 
     let mut args_map = Map::new();
+    let mut positionals: Vec<String> = Vec::new();
     let mut passthrough: Vec<String> = Vec::new();
     let mut after_dd = false;
     let mut compact = false;
@@ -145,8 +151,41 @@ fn main() {
             } else {
                 args_map.insert(key, Value::String(val));
             }
+        } else {
+            positionals.push(tok.clone());
         }
         i += 1;
+    }
+
+    if !positionals.is_empty() {
+        match cmd {
+            "read" => {
+                if !args_map.contains_key("targets") {
+                    let list: Vec<Value> = positionals
+                        .iter()
+                        .flat_map(|p| split_target_list(p))
+                        .map(|s| json!(s))
+                        .collect();
+                    args_map.insert("targets".to_string(), Value::Array(list));
+                }
+            }
+            "explore" => {
+                if !args_map.contains_key("query") {
+                    args_map.insert("query".to_string(), Value::String(positionals.join(" ")));
+                }
+            }
+            "symbol-context" => {
+                if !args_map.contains_key("symbol") {
+                    args_map.insert("symbol".to_string(), Value::String(positionals[0].clone()));
+                }
+            }
+            "status" | "taint" | "arch-facts" => {
+                if !args_map.contains_key("root") {
+                    args_map.insert("root".to_string(), Value::String(positionals[0].clone()));
+                }
+            }
+            _ => {}
+        }
     }
 
     if !passthrough.is_empty() {

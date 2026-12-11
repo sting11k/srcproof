@@ -94,12 +94,68 @@ fn sink_kind_info(k: u8) -> (&'static str, &'static str) {
 
 #[derive(Debug, Clone)]
 struct FileTaintSignals {
-    sources: Vec<(String, u8)>,        // (sym_id, src_kind)
+    sources: Vec<(String, u8)>,            // (sym_id, src_kind)
     sinks: Vec<(String, u8, u32, String)>, // (sym_id, sink_kind, line, code)
-    sanitizers: Vec<String>,           // sym_id
+    sanitizers: Vec<String>,               // sym_id
+    stream_only_callables: Vec<String>,    // sym_id (passes InputStream / getResourceAsStream, never File/Path)
 }
 
-fn looks_like_dynamic_sql(line: &str) -> bool {
+fn is_constant_map_lookup_sql(trimmed: &str, body_text: &str, file_text: &str) -> bool {
+    // Detect immutable compile-time Map.of(...) / enum catalog lookups like:
+    //   static final Map<String, Catalog> CATALOGS = Map.of(...);
+    //   Catalog catalog = CATALOGS.get(code);
+    //   jdbc.query("SELECT id, " + catalog.labelColumn + " AS name FROM " + catalog.table ...)
+    if !file_text.contains("Map.of(") && !file_text.contains("Map.ofEntries(") {
+        return false;
+    }
+    static INTERP_OBJ_RE: OnceLock<Regex> = OnceLock::new();
+    let obj_re = INTERP_OBJ_RE.get_or_init(|| {
+        Regex::new(r#"\+\s*([a-z][A-Za-z0-9_]*)\.[a-zA-Z_][A-Za-z0-9_]*"#).unwrap()
+    });
+    let mut vars: Vec<&str> = obj_re
+        .captures_iter(trimmed)
+        .filter_map(|c| c.get(1).map(|m| m.as_str()))
+        .collect();
+    if vars.is_empty() {
+        return false;
+    }
+    vars.sort_unstable();
+    vars.dedup();
+    // Every interpolated object variable must be assigned from an UPPER_CASE constant map `.get(`
+    // defined with `Map.of(` in the same file, and there must be no non-field bare `+ userVar` concat.
+    static BARE_PLUS_VAR_RE: OnceLock<Regex> = OnceLock::new();
+    let bare_re = BARE_PLUS_VAR_RE.get_or_init(|| {
+        Regex::new(r#"\+\s*([a-z][A-Za-z0-9_]*)\s*(?:\+|,|\)|$)"#).unwrap()
+    });
+    // Allow internal safe SQL clause variables like `where` only if assigned from literals/parameters in body
+    for cap in bare_re.captures_iter(trimmed) {
+        let v = &cap[1];
+        let safe_clause = v == "where"
+            && !body_text.contains(&format!("{v} = {v} +"))
+            && (body_text.contains("String where =") || body_text.contains("where ="));
+        if !safe_clause {
+            return false;
+        }
+    }
+    vars.iter().all(|v| {
+        let assign_pat = format!("{v} = ");
+        body_text.lines().any(|l| {
+            if let Some(pos) = l.find(&assign_pat) {
+                let rhs = l[pos + assign_pat.len()..].trim();
+                if let Some(dot) = rhs.find(".get(") {
+                    let map_name = rhs[..dot].trim();
+                    return map_name.len() >= 2
+                        && map_name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+                        && (file_text.contains(&format!("{map_name} = Map.of("))
+                            || file_text.contains(&format!("{map_name} = Map.ofEntries(")));
+                }
+            }
+            false
+        })
+    })
+}
+
+fn looks_like_dynamic_sql(line: &str, body_text: &str, file_text: &str) -> bool {
     let trimmed = line.trim();
     if trimmed.starts_with("//") || trimmed.starts_with('*') || trimmed.starts_with('#') {
         return false;
@@ -145,6 +201,9 @@ fn looks_like_dynamic_sql(line: &str) -> bool {
         Regex::new(r#"\(\s*[A-Z][A-Z0-9_]{2,}\s*\+\s*"[^"]*"\s*[,)]"#).unwrap()
     });
     if cpl.is_match(trimmed) {
+        return false;
+    }
+    if is_constant_map_lookup_sql(trimmed, body_text, file_text) {
         return false;
     }
     true
@@ -197,6 +256,15 @@ fn looks_like_path_traversal(line: &str, body_text: &str) -> bool {
     }
     // Path confinement sanitizer check (`.normalize()` + `.startsWith(`)
     if body_text.contains(".normalize()") && body_text.contains(".startsWith(") {
+        return false;
+    }
+    // Regex allowlist sanitization stripping path separators & dots (e.g. `replaceAll("[^a-zA-Z0-9_-]", "_")`)
+    if body_text.contains("replaceAll(\"[^a-zA-Z0-9")
+        || body_text.contains("replaceAll(\"[^A-Za-z0-9")
+        || body_text.contains("replaceAll(\"[^a-z0-9")
+        || body_text.contains("replaceAll(\"[^\\\\w")
+        || (body_text.contains("replace(\"..\"") && body_text.contains("replace(\"/\""))
+    {
         return false;
     }
     // Reject obvious safe system/temp path constants
@@ -253,15 +321,29 @@ fn looks_like_ssrf(line: &str) -> bool {
         || t.contains("restTemplate.postForObject(")
         || t.contains("webClient.get().uri(")
         || t.contains("webClient.post().uri(")
+        || t.contains("restClient.get().uri(")
+        || t.contains("restClient.post().uri(")
+        || t.contains("HttpRequest.newBuilder(")
+        || t.contains(".openConnection(")
+        || t.contains(".openStream(")
         || t.contains("requests.get(")
         || t.contains("requests.post(");
     if !has_http {
         return false;
     }
-    // Only flag when URI uses dynamic variable/concat rather than a static literal path
+    // Ignore purely static quoted URLs or relative paths
     static STATIC_URI_RE: OnceLock<Regex> = OnceLock::new();
-    let re = STATIC_URI_RE.get_or_init(|| Regex::new(r#"\(\s*"[^"]+"\s*[,)]"#).unwrap());
-    !re.is_match(t) && (t.contains("url") || t.contains("Url") || t.contains("uri") || t.contains("Uri") || t.contains(" + "))
+    let re = STATIC_URI_RE.get_or_init(|| {
+        Regex::new(r#"(?:exchange|getForObject|postForObject|uri|newBuilder|requests\.get|requests\.post)\s*\(\s*"[^"]+"\s*[,)]"#).unwrap()
+    });
+    if re.is_match(t) {
+        return false;
+    }
+    if t.contains("ResponseEntity.created(") || t.contains("URI.create(\"/") {
+        return false;
+    }
+    let tl = t.to_ascii_lowercase();
+    tl.contains("url") || tl.contains("uri") || tl.contains("endpoint") || tl.contains("href") || t.contains(" + ")
 }
 
 fn is_sanitizer_callable(sym: &SymbolNode, body_text: &str) -> bool {
@@ -328,6 +410,7 @@ fn scan_file_taint_signals(root: &Path, rel_file: &str, syms: &[&SymbolNode]) ->
         sources: Vec::new(),
         sinks: Vec::new(),
         sanitizers: Vec::new(),
+        stream_only_callables: Vec::new(),
     };
     let Ok(raw) = fs::read_to_string(root.join(rel_file)) else {
         return out;
@@ -352,6 +435,17 @@ fn scan_file_taint_signals(root: &Path, rel_file: &str, syms: &[&SymbolNode]) ->
         if is_sanitizer_callable(sym, &body_text) {
             out.sanitizers.push(sym.id.clone());
         }
+        // Detect stream-only callers (passing InputStream / getResourceAsStream, never File/Path)
+        // so overloaded `compile(InputStream)` calls do not falsely flow into `compile(File)` / `compile(String path)`!
+        if (body_text.contains("InputStream")
+            || body_text.contains("getInputStream(")
+            || body_text.contains("getResourceAsStream("))
+            && !body_text.contains("new File(")
+            && !body_text.contains("Paths.get(")
+            && !body_text.contains("Path.of(")
+        {
+            out.stream_only_callables.push(sym.id.clone());
+        }
 
         for (offset, &line_txt) in body_slice.iter().enumerate() {
             let ln = (s_idx + offset + 1) as u32;
@@ -363,7 +457,7 @@ fn scan_file_taint_signals(root: &Path, rel_file: &str, syms: &[&SymbolNode]) ->
                     t.to_string()
                 }
             };
-            if looks_like_dynamic_sql(line_txt) {
+            if looks_like_dynamic_sql(line_txt, &body_text, &raw) {
                 out.sinks.push((sym.id.clone(), SINK_SQL_INJECTION, ln, clip(line_txt)));
             }
             if looks_like_command_injection(line_txt) {
@@ -474,6 +568,9 @@ pub fn compute_taint_in_memory(
     let mut sinks_scanned = 0usize;
     let mut sanitizers_detected = 0usize;
 
+    let mut stream_only_set: FxHashSet<u32> = FxHashSet::default();
+    let mut path_sink_set: FxHashSet<u32> = FxHashSet::default();
+
     for sig in per_file {
         for (sid, sk) in sig.sources {
             if let Some(&idx) = id_to_idx.get(sid.as_str()) {
@@ -485,6 +582,9 @@ pub fn compute_taint_in_memory(
             if let Some(&idx) = id_to_idx.get(sid.as_str()) {
                 prog.taint_sink.push((idx, sk, ln));
                 sink_code_map.insert((idx, sk, ln), code);
+                if sk == SINK_PATH_TRAVERSAL {
+                    path_sink_set.insert(idx);
+                }
                 sinks_scanned += 1;
             }
         }
@@ -492,6 +592,11 @@ pub fn compute_taint_in_memory(
             if let Some(&idx) = id_to_idx.get(sid.as_str()) {
                 prog.sanitizer_node.push((idx,));
                 sanitizers_detected += 1;
+            }
+        }
+        for sid in sig.stream_only_callables {
+            if let Some(&idx) = id_to_idx.get(sid.as_str()) {
+                stream_only_set.insert(idx);
             }
         }
     }
@@ -509,6 +614,13 @@ pub fn compute_taint_in_memory(
     for e in &graph.calls {
         if let (Some(&f), Some(&t)) = (id_to_idx.get(e.from_id.as_str()), id_to_idx.get(e.to_id.as_str())) {
             if f != t {
+                // Skip overload mismatch: stream-only caller (passing InputStream) calling a File/String path sink overload
+                if stream_only_set.contains(&f) && path_sink_set.contains(&t) {
+                    let t_sig = idx_to_sym[t as usize].signature.as_deref().unwrap_or("");
+                    if !t_sig.contains("InputStream") && (t_sig.contains("File") || t_sig.contains("String") || t_sig.contains("Path")) {
+                        continue;
+                    }
+                }
                 prog.call_edge.push((f, t));
             }
         }

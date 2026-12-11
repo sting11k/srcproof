@@ -1,7 +1,7 @@
 use crate::lang::build_or_load_graph;
 use crate::read::estimate_tokens_bytes;
 use crate::snapshot::{assert_inside_root, resolve_root};
-use crate::types::{ProjectGraph, SymbolNode, is_likely_test_path};
+use crate::types::{IndexedSymbolEntry, ProjectGraph, SymbolNode, is_likely_test_path};
 use anyhow::Result;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -316,6 +316,34 @@ fn run_overview(
     })
 }
 
+fn get_or_build_search_index(graph: &ProjectGraph) -> &[IndexedSymbolEntry] {
+    graph.search_index.get_or_init(|| {
+        let mut fan_in: FxHashMap<&str, usize> = FxHashMap::default();
+        for c in &graph.calls {
+            *fan_in.entry(c.to_id.as_str()).or_insert(0) += 1;
+        }
+        graph
+            .symbols
+            .iter()
+            .enumerate()
+            .map(|(sym_idx, sym)| IndexedSymbolEntry {
+                sym_idx,
+                name_lower: sym.name.to_ascii_lowercase(),
+                qn_lower: sym.qualified_name.to_ascii_lowercase(),
+                name_norm: normalize_ident(&sym.name),
+                qn_norm: normalize_ident(&sym.qualified_name),
+                route_lower: sym
+                    .entrypoint
+                    .as_ref()
+                    .and_then(|e| e.route.as_deref())
+                    .map(|r| r.to_ascii_lowercase()),
+                fan_in: *fan_in.get(sym.id.as_str()).unwrap_or(&0),
+                is_test: is_likely_test_path(&sym.file),
+            })
+            .collect()
+    })
+}
+
 fn run_find(
     graph: &ProjectGraph,
     query: &str,
@@ -326,43 +354,33 @@ fn run_find(
     let q = query.trim();
     let ql = q.to_ascii_lowercase();
     let q_norm = normalize_ident(q);
+    let q_dot = format!(".{ql}");
+    let index = get_or_build_search_index(graph);
 
-    // Precompute incoming caller count per symbol for tie-breaking
-    let mut fan_in: FxHashMap<&str, usize> = FxHashMap::default();
-    for c in &graph.calls {
-        *fan_in.entry(c.to_id.as_str()).or_insert(0) += 1;
-    }
-
-    // Score matching symbols & routes
-    let mut sym_hits: Vec<(u8, usize, &SymbolNode)> = Vec::new();
-    for sym in &graph.symbols {
+    // Zero-allocation scan over pre-normalized in-memory symbol index!
+    let mut sym_hits: Vec<(u8, usize, bool, &SymbolNode)> = Vec::new();
+    for entry in index {
+        let sym = &graph.symbols[entry.sym_idx];
         if !scope_matches(&sym.file, scope) || !matches_role(sym, role) {
             continue;
         }
-        let name_l = sym.name.to_ascii_lowercase();
-        let qn_l = sym.qualified_name.to_ascii_lowercase();
-        let route_l = sym
-            .entrypoint
-            .as_ref()
-            .and_then(|e| e.route.as_deref())
-            .map(|r| r.to_ascii_lowercase());
-
         let tier: Option<u8> = if sym.name == q || sym.qualified_name == q {
             Some(0)
-        } else if name_l == ql || qn_l == ql || route_l.as_deref() == Some(ql.as_str()) {
-            Some(1)
-        } else if !q_norm.is_empty()
-            && (normalize_ident(&sym.name) == q_norm || normalize_ident(&sym.qualified_name) == q_norm)
+        } else if entry.name_lower == ql
+            || entry.qn_lower == ql
+            || entry.route_lower.as_deref() == Some(ql.as_str())
         {
+            Some(1)
+        } else if !q_norm.is_empty() && (entry.name_norm == q_norm || entry.qn_norm == q_norm) {
             Some(2)
-        } else if name_l.starts_with(&ql)
-            || qn_l.ends_with(&format!(".{ql}"))
-            || route_l.as_deref().map(|r| r.contains(&ql)).unwrap_or(false)
+        } else if entry.name_lower.starts_with(&ql)
+            || entry.qn_lower.ends_with(&q_dot)
+            || entry.route_lower.as_deref().map(|r| r.contains(&ql)).unwrap_or(false)
         {
             Some(3)
-        } else if name_l.contains(&ql)
-            || qn_l.contains(&ql)
-            || (!q_norm.is_empty() && q_norm.len() >= 4 && normalize_ident(&sym.qualified_name).contains(&q_norm))
+        } else if entry.name_lower.contains(&ql)
+            || entry.qn_lower.contains(&ql)
+            || (!q_norm.is_empty() && q_norm.len() >= 4 && entry.qn_norm.contains(&q_norm))
         {
             Some(4)
         } else {
@@ -370,16 +388,15 @@ fn run_find(
         };
 
         if let Some(t) = tier {
-            let fi = *fan_in.get(sym.id.as_str()).unwrap_or(&0);
-            sym_hits.push((t, fi, sym));
+            sym_hits.push((t, entry.fan_in, entry.is_test, sym));
         }
     }
 
     sym_hits.sort_by(|a, b| {
         a.0.cmp(&b.0)
-            .then_with(|| is_likely_test_path(&a.2.file).cmp(&is_likely_test_path(&b.2.file)))
+            .then_with(|| a.2.cmp(&b.2))
             .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| a.2.qualified_name.cmp(&b.2.qualified_name))
+            .then_with(|| a.3.qualified_name.cmp(&b.3.qualified_name))
     });
 
     // Matching files
@@ -403,22 +420,19 @@ fn run_find(
     let mut did_you_mean: Vec<Value> = Vec::new();
     if sym_hits.len() < 3 && q_norm.len() >= 3 {
         let max_dist = if q_norm.len() <= 5 { 1 } else if q_norm.len() <= 10 { 2 } else { 3 };
-        let existing_ids: FxHashSet<&str> = sym_hits.iter().map(|(_, _, s)| s.id.as_str()).collect();
+        let existing_ids: FxHashSet<&str> = sym_hits.iter().map(|(_, _, _, s)| s.id.as_str()).collect();
         let mut fuzzy: Vec<(usize, usize, &SymbolNode)> = Vec::new();
-        for sym in &graph.symbols {
-            if existing_ids.contains(sym.id.as_str())
+        for entry in index {
+            let sym = &graph.symbols[entry.sym_idx];
+            if entry.name_norm.is_empty()
+                || existing_ids.contains(sym.id.as_str())
                 || !scope_matches(&sym.file, scope)
                 || !matches_role(sym, role)
             {
                 continue;
             }
-            let cand_norm = normalize_ident(&sym.name);
-            if cand_norm.is_empty() {
-                continue;
-            }
-            if let Some(d) = damerau_levenshtein_bounded(&q_norm, &cand_norm, max_dist) {
-                let fi = *fan_in.get(sym.id.as_str()).unwrap_or(&0);
-                fuzzy.push((d, fi, sym));
+            if let Some(d) = damerau_levenshtein_bounded(&q_norm, &entry.name_norm, max_dist) {
+                fuzzy.push((d, entry.fan_in, sym));
             }
         }
         fuzzy.sort_by(|a, b| {
@@ -447,7 +461,7 @@ fn run_find(
     let symbols: Vec<Value> = sym_hits
         .iter()
         .take(max_items)
-        .map(|(tier, fi, s)| {
+        .map(|(tier, fi, _, s)| {
             json!({
                 "qualified_name": s.qualified_name,
                 "name": s.name,
@@ -471,7 +485,7 @@ fn run_find(
 
     let files_sample: Vec<&str> = file_hits.iter().take(12).map(|s| s.as_str()).collect();
     let mut next_actions = Vec::new();
-    if let Some((_, _, first)) = sym_hits.first() {
+    if let Some((_, _, _, first)) = sym_hits.first() {
         next_actions.push(format!(
             "srcproof_read targets=[\"{}:{}\"] flow_map=true",
             first.file, first.qualified_name

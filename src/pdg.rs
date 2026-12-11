@@ -533,8 +533,83 @@ impl<'a> CfgBuilder<'a> {
                 });
                 return (Some(idx), vec![idx]);
             }
+            "let_declaration" => {
+                let vname = node
+                    .child_by_field_name("pattern")
+                    .map(|p| extract_root_ident(p, self.src))
+                    .filter(|s| !s.is_empty());
+                if let Some(ref vn) = vname {
+                    defs.push(vn.clone());
+                }
+                if let Some(val) = node.child_by_field_name("value") {
+                    if matches!(val.kind(), "if_expression" | "match_expression") {
+                        if let Some(cond) = val.child_by_field_name("condition").or_else(|| val.child_by_field_name("value")) {
+                            collect_field_sensitive_uses(cond, self.src, &mut uses);
+                        }
+                        let cond_idx = self.add_stmt(StmtNode {
+                            index: 0, line, end_line, text, defs, uses,
+                            ast_ctrl_parents: ctrl_parents.to_vec(), calls, is_return: false, is_throw: false,
+                        });
+                        let mut next_cp = ctrl_parents.to_vec();
+                        next_cp.push(cond_idx);
+                        let mut exits = Vec::new();
+                        if val.kind() == "if_expression" {
+                            if let Some(cons) = val.child_by_field_name("consequence") {
+                                let (te, tx) = self.build_node(cons, &next_cp);
+                                if let Some(e) = te {
+                                    self.add_edge(cond_idx, e);
+                                    exits.extend(tx);
+                                }
+                            }
+                            if let Some(alt) = val.child_by_field_name("alternative") {
+                                let target = if alt.kind() == "else_clause" { alt.named_child(0).unwrap_or(alt) } else { alt };
+                                let (ae, ax) = self.build_node(target, &next_cp);
+                                if let Some(e) = ae {
+                                    self.add_edge(cond_idx, e);
+                                    exits.extend(ax);
+                                }
+                            } else {
+                                exits.push(cond_idx);
+                            }
+                        } else if let Some(body) = val.child_by_field_name("body") {
+                            let mut c = body.walk();
+                            for arm in body.named_children(&mut c) {
+                                if let Some(v) = arm.child_by_field_name("value") {
+                                    let (ae, ax) = self.build_node(v, &next_cp);
+                                    if let Some(e) = ae {
+                                        self.add_edge(cond_idx, e);
+                                        exits.extend(ax);
+                                    }
+                                }
+                            }
+                            if exits.is_empty() {
+                                exits.push(cond_idx);
+                            }
+                        }
+                        return (Some(cond_idx), exits);
+                    }
+                    collect_field_sensitive_uses(val, self.src, &mut uses);
+                    collect_call_sites_ts(val, self.src, vname.as_deref(), self.calls_by_line, &mut calls);
+                }
+                let idx = self.add_stmt(StmtNode {
+                    index: 0, line, end_line, text, defs, uses,
+                    ast_ctrl_parents: ctrl_parents.to_vec(), calls, is_return, is_throw,
+                });
+                return (Some(idx), vec![idx]);
+            }
             "expression_statement" => {
                 let expr = node.named_child(0).unwrap_or(node);
+                if matches!(
+                    expr.kind(),
+                    "if_expression"
+                        | "match_expression"
+                        | "while_expression"
+                        | "for_expression"
+                        | "loop_expression"
+                        | "return_expression"
+                ) {
+                    return self.build_node(expr, ctrl_parents);
+                }
                 if expr.kind() == "assignment_expression" || expr.kind() == "augmented_assignment_expression" {
                     let lhs = expr.child_by_field_name("left");
                     let rhs = expr.child_by_field_name("right");
@@ -580,7 +655,7 @@ impl<'a> CfgBuilder<'a> {
                 });
                 return (Some(idx), vec![idx]);
             }
-            "return_statement" => {
+            "return_statement" | "return_expression" => {
                 is_return = true;
                 collect_field_sensitive_uses(node, self.src, &mut uses);
                 collect_call_sites_ts(node, self.src, None, self.calls_by_line, &mut calls);
@@ -591,7 +666,7 @@ impl<'a> CfgBuilder<'a> {
                 self.exit_nodes.push(idx);
                 return (Some(idx), Vec::new());
             }
-            "throw_statement" | "raise_statement" => {
+            "throw_statement" | "raise_statement" | "throw_expression" => {
                 is_throw = true;
                 collect_field_sensitive_uses(node, self.src, &mut uses);
                 collect_call_sites_ts(node, self.src, None, self.calls_by_line, &mut calls);
@@ -602,7 +677,7 @@ impl<'a> CfgBuilder<'a> {
                 self.exit_nodes.push(idx);
                 return (Some(idx), Vec::new());
             }
-            "if_statement" => {
+            "if_statement" | "if_expression" => {
                 if let Some(cond) = node.child_by_field_name("condition") {
                     collect_field_sensitive_uses(cond, self.src, &mut uses);
                     collect_call_sites_ts(cond, self.src, None, self.calls_by_line, &mut calls);
@@ -626,7 +701,12 @@ impl<'a> CfgBuilder<'a> {
                     exits.push(cond_idx);
                 }
                 if let Some(alt) = node.child_by_field_name("alternative") {
-                    let (e_entry, e_exits) = self.build_node(alt, &next_cp);
+                    let target = if alt.kind() == "else_clause" {
+                        alt.named_child(0).unwrap_or(alt)
+                    } else {
+                        alt
+                    };
+                    let (e_entry, e_exits) = self.build_node(target, &next_cp);
                     if let Some(ee) = e_entry {
                         self.add_edge(cond_idx, ee);
                         exits.extend(e_exits);
@@ -638,12 +718,27 @@ impl<'a> CfgBuilder<'a> {
                 }
                 return (Some(cond_idx), exits);
             }
-            "while_statement" | "for_statement" | "enhanced_for_statement" | "for_in_statement" | "for_of_statement" => {
-                if let Some(cond) = node.child_by_field_name("condition").or_else(|| node.child_by_field_name("value")).or_else(|| node.child_by_field_name("right")) {
+            "while_statement"
+            | "for_statement"
+            | "enhanced_for_statement"
+            | "for_in_statement"
+            | "for_of_statement"
+            | "while_expression"
+            | "for_expression"
+            | "loop_expression" => {
+                if let Some(cond) = node
+                    .child_by_field_name("condition")
+                    .or_else(|| node.child_by_field_name("value"))
+                    .or_else(|| node.child_by_field_name("right"))
+                {
                     collect_field_sensitive_uses(cond, self.src, &mut uses);
                     collect_call_sites_ts(cond, self.src, None, self.calls_by_line, &mut calls);
                 }
-                if let Some(name) = node.child_by_field_name("name").or_else(|| node.child_by_field_name("left")) {
+                if let Some(name) = node
+                    .child_by_field_name("name")
+                    .or_else(|| node.child_by_field_name("pattern"))
+                    .or_else(|| node.child_by_field_name("left"))
+                {
                     let dn = extract_root_ident(name, self.src);
                     if !dn.is_empty() {
                         defs.push(dn);
@@ -741,7 +836,7 @@ impl<'a> CfgBuilder<'a> {
                 }
                 return (Some(try_idx), exits);
             }
-            "switch_expression" | "switch_statement" => {
+            "switch_expression" | "switch_statement" | "match_expression" => {
                 if let Some(cond) = node.child_by_field_name("condition").or_else(|| node.child_by_field_name("value")) {
                     collect_field_sensitive_uses(cond, self.src, &mut uses);
                 }
@@ -755,6 +850,16 @@ impl<'a> CfgBuilder<'a> {
                 if let Some(body) = node.child_by_field_name("body") {
                     let mut c = body.walk();
                     for grp in body.named_children(&mut c) {
+                        if grp.kind() == "match_arm" {
+                            if let Some(v) = grp.child_by_field_name("value") {
+                                let (ge, gx) = self.build_node(v, &next_cp);
+                                if let Some(entry) = ge {
+                                    self.add_edge(sw_idx, entry);
+                                    exits.extend(gx);
+                                }
+                            }
+                            continue;
+                        }
                         let mut gc = grp.walk();
                         let stmts: Vec<Node<'_>> = grp
                             .named_children(&mut gc)
