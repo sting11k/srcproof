@@ -1,11 +1,13 @@
-use crate::lang::build_or_load_graph;
+use crate::lang::{build_or_load_graph, try_open_fact_store};
 use crate::lang::java::parse_java_bytes_symbols;
 use crate::lang::ts_vue::parse_ts_vue_bytes_symbols;
 use crate::pdg::{CallablePdg, extract_file_pdgs_from_bytes};
 use crate::snapshot::{
-    assert_inside_root, git_find_path_at_ref, git_read_file_at_ref, resolve_root, to_posix_rel,
+    assert_inside_root, git_find_path_at_ref, git_read_file_at_ref, inspect_snapshot_fast_head,
+    resolve_root, to_posix_rel,
 };
-use crate::types::{LanguageId, ProjectGraph, SymbolNode, is_likely_test_path};
+use crate::types::{CacheStats, LanguageId, ProjectGraph, SymbolNode, is_likely_test_path};
+use std::time::Instant;
 use anyhow::{Result, bail};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -640,6 +642,38 @@ fn render_numbered_code(
     (out, 0, false)
 }
 
+fn extract_direct_imports(content: &str) -> (usize, Vec<String>) {
+    let mut total = 0usize;
+    let mut sample = Vec::new();
+    for line in content.lines().take(120) {
+        let t = line.trim();
+        let spec = if let Some(rest) = t.strip_prefix("import ") {
+            let clean = rest
+                .trim_start_matches("static ")
+                .trim_end_matches(';')
+                .trim();
+            if let Some(idx) = clean.rfind("from ") {
+                clean[idx + 5..].trim().trim_matches(|c| c == '\'' || c == '"')
+            } else {
+                clean
+            }
+        } else if let Some(rest) = t.strip_prefix("use ") {
+            rest.trim_end_matches(';').trim()
+        } else if t.starts_with("from ") && t.contains(" import ") {
+            t.trim()
+        } else {
+            continue;
+        };
+        if !spec.is_empty() {
+            total += 1;
+            if sample.len() < 15 {
+                sample.push(spec.to_string());
+            }
+        }
+    }
+    (total, sample)
+}
+
 fn build_file_outline(
     rel_file: &str,
     content: &str,
@@ -649,13 +683,19 @@ fn build_file_outline(
 ) -> (Value, usize, bool) {
     let total_lines = content.lines().count();
     let est_tokens = estimate_tokens_str(content);
-    let imports: Vec<String> = graph
-        .imports
-        .iter()
-        .filter(|e| e.from_file == rel_file)
-        .map(|e| e.specifier.clone())
-        .take(15)
-        .collect();
+    let (imports_count, imports) = if !graph.imports.is_empty() {
+        let cnt = graph.imports.iter().filter(|e| e.from_file == rel_file).count();
+        let sample: Vec<String> = graph
+            .imports
+            .iter()
+            .filter(|e| e.from_file == rel_file)
+            .map(|e| e.specifier.clone())
+            .take(15)
+            .collect();
+        (cnt, sample)
+    } else {
+        extract_direct_imports(content)
+    };
 
     let mut syms: Vec<&SymbolNode> = if let Some(ov) = syms_override {
         ov.iter().collect()
@@ -696,7 +736,7 @@ fn build_file_outline(
         "file": rel_file,
         "total_lines": total_lines,
         "estimated_tokens": est_tokens,
-        "imports_count": graph.imports.iter().filter(|e| e.from_file == rel_file).count(),
+        "imports_count": imports_count,
         "imports_sample": imports,
         "symbols": outline_items,
         "omitted_symbols": omitted_syms,
@@ -878,6 +918,295 @@ pub fn query_read(
         bail!("srcproof_read could not parse any targets");
     }
     let git_ref = git_ref.map(str::trim).filter(|s| !s.is_empty());
+
+    // ZERO-GRAPH DIRECT SINGLE-FILE FAST PATH (~4-12ms even on 3,800-file repos in stateless CLI mode!):
+    // When `mode != "compare"` and every target gives an explicit existing file path (or explicit git_ref path),
+    // parse ONLY the requested file(s) directly (Java/TS/JS/Vue) or read symbols via O(log N) SQLite `query_symbols_by_file`!
+    let fast_direct_eligible = mode != "compare"
+        && parsed.iter().all(|pt| {
+            let Some(fh) = pt.file_hint.as_deref() else {
+                return false;
+            };
+            if let Some(gref) = git_ref {
+                let norm = fh.replace('\\', "/").trim_start_matches("./").to_string();
+                !norm.starts_with('/')
+                    && !norm.split('/').any(|s| s == "..")
+                    && LanguageId::from_extension(&norm).map(|l| matches!(l, LanguageId::Java | LanguageId::Typescript | LanguageId::Javascript | LanguageId::Vue)).unwrap_or(false)
+                    && git_read_file_at_ref(&root, gref, &norm).is_ok()
+            } else if let Ok(abs) = assert_inside_root(&root, fh) {
+                abs.is_file()
+            } else {
+                false
+            }
+        });
+
+    if fast_direct_eligible {
+        let t0 = Instant::now();
+        let mut all_syms_resolved = true;
+        let mut direct_files: Vec<(String, String, Vec<SymbolNode>)> = Vec::with_capacity(parsed.len());
+        let mut direct_text_cache: FxHashMap<String, String> = FxHashMap::default();
+        let mut direct_sym_cache: FxHashMap<String, Vec<SymbolNode>> = FxHashMap::default();
+        let mut sqlite_store_opt: Option<(crate::cache::SrcproofCache, String)> = None;
+
+        for pt in &parsed {
+            let fh = pt.file_hint.as_deref().unwrap();
+            let rel = if git_ref.is_some() {
+                fh.replace('\\', "/").trim_start_matches("./").to_string()
+            } else {
+                let abs = assert_inside_root(&root, fh)?;
+                to_posix_rel(&root, &abs)
+            };
+            let txt = if let Some(c) = direct_text_cache.get(&rel) {
+                c.clone()
+            } else {
+                let t = if let Some(gref) = git_ref {
+                    git_read_file_at_ref(&root, gref, &rel)?
+                } else {
+                    fs::read_to_string(assert_inside_root(&root, &rel)?)?
+                };
+                direct_text_cache.insert(rel.clone(), t.clone());
+                t
+            };
+            let syms = if let Some(s) = direct_sym_cache.get(&rel) {
+                s.clone()
+            } else {
+                let parsed_direct = parse_historical_symbols(&rel, &txt);
+                let resolved_syms = if !parsed_direct.is_empty() {
+                    parsed_direct
+                } else {
+                    // For non-Java/TS languages (Rust, Python, Go, ...), try O(log N) SQLite per-file query!
+                    if sqlite_store_opt.is_none() && git_ref.is_none() {
+                        if let Some((st, fp, _, _)) = try_open_fact_store(&root, use_cache, cache_path) {
+                            sqlite_store_opt = Some((st, fp));
+                        }
+                    }
+                    if let Some((ref st, ref fp)) = sqlite_store_opt {
+                        st.query_symbols_by_file(fp, &rel)
+                    } else {
+                        Vec::new()
+                    }
+                };
+                if resolved_syms.is_empty()
+                    && (matches!(pt.selector, TargetSelector::Symbol(_))
+                        || mode == "outline"
+                        || (mode == "auto" && matches!(pt.selector, TargetSelector::WholeFile) && txt.lines().count() > 45))
+                {
+                    all_syms_resolved = false;
+                    break;
+                }
+                direct_sym_cache.insert(rel.clone(), resolved_syms.clone());
+                resolved_syms
+            };
+            direct_files.push((rel, txt, syms));
+        }
+
+        if all_syms_resolved {
+            let empty_graph = ProjectGraph::default();
+            let snapshot = inspect_snapshot_fast_head(&root);
+            let mut pdg_cache: FxHashMap<String, Vec<CallablePdg>> = FxHashMap::default();
+            let n_targets = parsed.len();
+            let mut remaining_budget = budget_tokens.saturating_sub(75).max(100);
+            let mut total_est_tokens = 75usize;
+            let mut any_compacted = false;
+            let mut sections: Vec<Value> = Vec::with_capacity(n_targets);
+            let mut next_actions: Vec<String> = Vec::new();
+            let ref_suffix = git_ref.map(|r| format!(" git_ref=\"{r}\"")).unwrap_or_default();
+
+            for (idx, (pt, (rel_file, content, syms))) in parsed.iter().zip(direct_files.into_iter()).enumerate() {
+                let targets_left = n_targets - idx;
+                let per_section_budget = (remaining_budget / targets_left).max(100);
+                let lines_vec: Vec<&str> = content.lines().collect();
+                let file_total_lines = lines_vec.len() as u32;
+
+                let want_outline = mode == "outline"
+                    || (mode == "auto"
+                        && matches!(pt.selector, TargetSelector::WholeFile)
+                        && file_total_lines > 45);
+                let want_flow_only = mode == "flow_map";
+
+                if want_outline {
+                    let (outline, sec_toks, compacted) =
+                        build_file_outline(&rel_file, &content, Some(&syms), &empty_graph, per_section_budget);
+                    if compacted {
+                        any_compacted = true;
+                    }
+                    total_est_tokens += sec_toks;
+                    remaining_budget = remaining_budget.saturating_sub(sec_toks);
+                    if let Some(first_sym) = outline["symbols"]
+                        .as_array()
+                        .and_then(|a| a.iter().find(|s| s["kind"].as_str() == Some("callable")))
+                        .and_then(|s| s["qualified_name"].as_str())
+                    {
+                        next_actions.push(format!(
+                            "srcproof_read targets=[\"{rel_file}:{first_sym}\"] flow_map=true{ref_suffix}"
+                        ));
+                    }
+                    sections.push(json!({
+                        "target": pt.raw,
+                        "file": rel_file,
+                        "section_kind": "outline",
+                        "total_lines": file_total_lines,
+                        "estimated_tokens": sec_toks,
+                        "compacted": compacted,
+                        "outline": outline,
+                    }));
+                    continue;
+                }
+
+                let sym_opt = match &pt.selector {
+                    TargetSelector::Symbol(sym_name) => find_symbol_in_slice(&syms, sym_name, Some(&rel_file)).cloned(),
+                    _ => None,
+                };
+                if matches!(pt.selector, TargetSelector::Symbol(_)) && sym_opt.is_none() {
+                    sections.push(json!({
+                        "target": pt.raw,
+                        "file": rel_file,
+                        "error": format!("Symbol not found in `{rel_file}`"),
+                    }));
+                    continue;
+                }
+
+                let (start_line, end_line, enclosing_sym): (u32, u32, Option<SymbolNode>) = match &pt.selector {
+                    TargetSelector::WholeFile => (1, file_total_lines.max(1), None),
+                    TargetSelector::Line(ln) => {
+                        let enc = syms
+                            .iter()
+                            .filter(|s| s.start_line <= *ln && s.end_line >= *ln)
+                            .min_by_key(|s| s.end_line.saturating_sub(s.start_line))
+                            .cloned();
+                        (
+                            ln.saturating_sub(context_lines).max(1),
+                            (*ln + context_lines).min(file_total_lines.max(1)),
+                            enc,
+                        )
+                    }
+                    TargetSelector::Range(a, b) => {
+                        let enc = syms
+                            .iter()
+                            .filter(|s| s.start_line <= *a && s.end_line >= *a)
+                            .min_by_key(|s| s.end_line.saturating_sub(s.start_line))
+                            .cloned();
+                        (*a, (*b).min(file_total_lines.max(1)), enc)
+                    }
+                    TargetSelector::Symbol(_) => {
+                        let s = sym_opt.as_ref().unwrap();
+                        (s.start_line, s.end_line.min(file_total_lines.max(1)), Some(s.clone()))
+                    }
+                };
+
+                let mut fm_tokens = 0usize;
+                let mut fm_compacted = false;
+                let flow_map_val = if include_flow_map || want_flow_only {
+                    let target_sym = sym_opt.as_ref().or(enclosing_sym.as_ref());
+                    if let Some(s) = target_sym {
+                        let flow_budget = if want_flow_only {
+                            per_section_budget.saturating_sub(30).max(80)
+                        } else {
+                            ((per_section_budget * 38) / 100)
+                                .max(85)
+                                .min(per_section_budget.saturating_sub(90).max(85))
+                        };
+                        let pdgs = pdg_cache.entry(rel_file.clone()).or_insert_with(|| {
+                            extract_file_pdgs_from_bytes(&rel_file, content.as_bytes(), Some(&syms), &empty_graph)
+                        });
+                        pdgs.iter()
+                            .find(|p| p.symbol_id == s.id || p.qualified_name == s.qualified_name || p.qualified_name.ends_with(&format!(".{}", s.name)))
+                            .map(|pdg| {
+                                let fm = build_flow_map_budgeted(pdg, flow_budget);
+                                fm_tokens = fm.estimated_tokens;
+                                fm_compacted = fm.truncated;
+                                serde_json::to_value(fm).unwrap_or(Value::Null)
+                            })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let code_budget = per_section_budget.saturating_sub(fm_tokens + 30).max(60);
+                let (code_text, omitted_lines, code_compacted) = if want_flow_only && flow_map_val.is_some() {
+                    (String::new(), 0usize, false)
+                } else {
+                    render_numbered_code(&lines_vec, start_line, end_line, code_budget)
+                };
+                let compacted = code_compacted || fm_compacted;
+                if compacted {
+                    any_compacted = true;
+                }
+                let sec_toks = 28 + fm_tokens + estimate_tokens_str(&code_text);
+                total_est_tokens += sec_toks;
+                remaining_budget = remaining_budget.saturating_sub(sec_toks);
+
+                if let Some(s) = &enclosing_sym {
+                    if !include_flow_map && !want_flow_only && next_actions.len() < 3 {
+                        next_actions.push(format!(
+                            "srcproof_read targets=[\"{rel_file}:{}\"] flow_map=true{ref_suffix}",
+                            s.qualified_name
+                        ));
+                    }
+                    if next_actions.len() < 4 {
+                        next_actions.push(format!(
+                            "srcproof_symbol_context symbol=\"{}\" file=\"{rel_file}\"",
+                            s.qualified_name
+                        ));
+                    }
+                }
+
+                sections.push(json!({
+                    "target": pt.raw,
+                    "file": rel_file,
+                    "section_kind": if want_flow_only && flow_map_val.is_some() { "flow_map" } else { "code" },
+                    "lines": [start_line, end_line],
+                    "total_file_lines": file_total_lines,
+                    "estimated_tokens": sec_toks,
+                    "compacted": compacted,
+                    "omitted_lines": omitted_lines,
+                    "enclosing_symbol": enclosing_sym.map(|s| json!({
+                        "qualified_name": s.qualified_name,
+                        "kind": s.kind,
+                        "lines": [s.start_line, s.end_line],
+                        "signature": s.signature,
+                        "guards": s.guards,
+                        "entrypoint": s.entrypoint,
+                    })),
+                    "code": if code_text.is_empty() { Value::Null } else { Value::String(code_text) },
+                    "flow_map": flow_map_val.unwrap_or(Value::Null),
+                }));
+            }
+
+            next_actions.dedup();
+            next_actions.truncate(4);
+            return Ok(json!({
+                "snapshot": snapshot,
+                "git_ref": git_ref,
+                "mode": mode,
+                "budget_tokens": budget_tokens,
+                "estimated_tokens": total_est_tokens,
+                "compacted": any_compacted,
+                "sections": sections,
+                "confidence": match (git_ref.is_some(), include_flow_map || mode == "flow_map") {
+                    (true, true) => "exact historical gix blob + historical CFG/PDG static flow map",
+                    (true, false) => "exact historical gix blob + historical AST symbols",
+                    (false, true) => "exact source text + CFG/PDG static flow map",
+                    (false, false) => "exact source text + direct AST outline",
+                },
+                "caveat": if any_compacted {
+                    "Budget enforced strictly across Flow Map + code; raise budget_tokens or narrow targets for full detail."
+                } else {
+                    "Flow Map is intra-procedural static CFG/def-use; use srcproof_slice or srcproof_chop for inter-procedural causal paths."
+                },
+                "next_actions": next_actions,
+                "cache": CacheStats {
+                    enabled: use_cache,
+                    path: String::new(),
+                    snapshot_hit: true,
+                    git_fast_path: true,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                },
+            }));
+        }
+    }
 
     let res = build_or_load_graph(&root, use_cache, cache_path)?;
     let graph = &res.graph;

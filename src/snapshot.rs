@@ -39,6 +39,38 @@ pub fn assert_inside_root(root: &Path, target: &str) -> Result<PathBuf> {
     Ok(canon_target)
 }
 
+/// Ultra-fast read-only HEAD/branch metadata via `gix` (~0.3ms, skips 3,800-file worktree status scan).
+/// Used ONLY by direct single-file `srcproof_read` fast paths that do not mint Sentinel evidence tokens.
+pub fn inspect_snapshot_fast_head(root: &Path) -> SnapshotInfo {
+    let root_str = root.to_string_lossy().to_string();
+    let Ok(repo) = gix::open_opts(root, gix::open::Options::isolated())
+        .or_else(|_| gix::discover(root))
+    else {
+        return SnapshotInfo {
+            root: root_str,
+            is_git: false,
+            head_sha: None,
+            branch: None,
+            dirty_count: 0,
+            dirty_hash: "non-git".to_string(),
+        };
+    };
+    let head_sha = repo.head_id().ok().map(|id| id.to_hex().to_string());
+    let branch = repo
+        .head_name()
+        .ok()
+        .flatten()
+        .map(|name| name.shorten().to_string());
+    SnapshotInfo {
+        root: root_str,
+        is_git: true,
+        head_sha,
+        branch,
+        dirty_count: 0,
+        dirty_hash: "fast".to_string(),
+    }
+}
+
 /// Pure-Rust in-process Git snapshot inspection using `gix` (zero `git` subprocess spawn!).
 /// Falls back cleanly to non-git metadata if not inside a Git repo.
 pub fn inspect_snapshot(root: &Path) -> SnapshotInfo {

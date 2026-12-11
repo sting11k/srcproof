@@ -8,7 +8,7 @@
 
 ## Highlights
 
-- **Single Native Rust Binary (`mimalloc`, pure-Rust `gix`, SQLite WAL + BLAKE3 cache):** cold-indexes ~3,800 Java files in ~1.6–2.3s; warm in-memory MCP queries run in **15–70 ms**; cross-repo FE↔BE linking runs in **~38 ms**.
+- **Single Native Rust Binary (`mimalloc`, pure-Rust `gix`, SQLite WAL + BLAKE3 cache):** cold-indexes ~3,800 Java files in ~1.7–2.1s; zero-graph single-file reads run in **1.9–9.5 ms** (MCP) / **7.1–12.9 ms** (CLI); warm graph MCP queries run in **15–62 ms**; cross-repo FE↔BE linking runs in **~27 ms**.
 - **Token-Budgeted Smart Read, Historical `gix` `git_ref`, CFG Flow Map & Structural Compare (`srcproof_read`):**
   - Token-aware file outlines (`~tokens`, guards, HTTP routes).
   - Batch multi-symbol / multi-range reads (`File.java:symA,symB`, `File.java:40-60,90-110`, bare `Class.method`) under a **hard `budget_tokens` ceiling** across both Flow Map and code.
@@ -98,11 +98,29 @@ Measured on a real production 3,815-file Spring Boot Java backend + 917-file Vue
 |---|---:|---|
 | Cold index (3,815 Java files / 917 TS+Vue files) | **1.7 s / 154 ms** | Zero JVM, zero WASM, `mimalloc` + `rayon` |
 | Warm `status` / `explore overview` (917f) / `explore find` (3,815f) | **16 ms / 15 ms / 21 ms** | Git fast-path + in-memory LRU + `OnceLock` search index |
-| `read` outline / historical `git_ref` / `compare` | **16 ms / 26 ms / 29 ms** | Pure-Rust `gix` blob + AST/CFG (Java, TS/Vue, Rust, ...) |
-| `read` batch 3 methods + Flow Map (`budget=1800`) | **27 ms** | **~1,921 tokens** vs ~38,510 raw (**-95.0%**) |
+| `read` outline / historical `git_ref` Flow Map / `compare` | **1.9 ms / 2.2 ms / 31 ms** | Zero-graph single-file fast path + pure-Rust `gix` blob AST/CFG (CLI: `7.1 ms` / `5.6 ms`) |
+| `read` method + CFG Flow Map (`1,400L` service) / 3-method batch | **9.5 ms / 27 ms** | CLI: `12.9 ms`; 3-method batch **~1,921 tokens** vs ~38,510 raw (**-95.0%**) |
 | 8-hop `chop` across 4 files / `taint` (3,815f) / `gate` | **37 ms / 62 ms / 16 ms** | HRB 2-pass PDG / compiled `ascent!` Datalog / BLAKE3 ledger |
 | Cross-repo FE ↔ BE (246 calls × 732 routes) | **27 ms** | Links routes, guards, and breaking changes |
-| `review_pack` (9-file diff / 708-file merge) | **167 ms / 308 ms** | Diff manifest, semantic diff, seams, SQL, taint |
+| `review_pack` (9-file diff / 708-file merge) | **167 ms / 342 ms** | Diff manifest, semantic diff, seams, SQL, taint |
+
+### Head-to-Head vs `srcwalk v1.8.1` (3,815-file Spring Boot Java Monorepo)
+
+Median of 3 runs on Apple Silicon (both native Rust binaries: `srcproof` 35.2 MB vs `srcwalk` 36.2 MB; strictly read-only):
+
+| Task | `srcwalk v1.8.1` (CLI) | `srcproof v0.1.0` (CLI / MCP) | Delta & Qualitative Notes |
+|---|---:|---:|---|
+| **File outline** (252L controller) | `11.4 ms` · `628t` | **`7.1 ms` / `1.9 ms`** · `707t` | **1.6× CLI / 6.0× MCP faster**; includes `base_route`, HTTP routes & `g=1` auth guard badges |
+| **Context + Flow Map** (1,400L service method) | `91.5 ms` · `1,984t` | **`12.9 ms` / `9.5 ms`** · **`1,271t`** | **7.1× CLI / 9.6× MCP faster, -36% tokens** |
+| **Historical `git_ref` Flow Map** | *N/A* | **`5.6 ms` / `2.2 ms`** · `670t` | In-process `gix` blob read + CFG (zero `git show` subprocesses) |
+| **Discover exact symbol** (3,815f) | `111.6 ms` · `766t` | **`21.5 ms`** (MCP) · **`571t`** | **5.2× faster, -25% tokens** |
+| **Discover typo + `snake_case`** (3,815f) | `159.4 ms` *(ranked IT test)* | **`25.1 ms`** (MCP) *(ranked prod)* | **6.3× faster**, production-first ranking via role & fan-in |
+| **Callers / Symbol Context** (3,815f) | `120.0 ms` | **`46.9 ms` / `38.6 ms`** | **2.6× CLI / 3.1× MCP faster** |
+| **Full-repo overview** (3,815f) | `41.9 ms` | **`37.6 ms`** (MCP) | Adds `~tokens`, production hotspots & inter-dir edges |
+| **Structural compare** (2 endpoints) | `10.1 ms` · `543t` *(syntax-only)* | `31.2 ms` (MCP) · **`482t`** | Detects `GUARD_ASYMMETRY`, polymorphic callees & CFG shape |
+| **Large PR review** (708 files) | `7,018.3 ms` · `5,998t` *(diff metadata)* | **`1,196.3 ms` / `342.0 ms`** · **`5,544t`** | **5.9× CLI / 20.5× MCP faster**; flags `SECURITY_REGRESSION`, SQL migrations, test seams & BLAKE3 receipt |
+
+*Trade-off note:* `srcwalk` is stateless (`0 ms` cold index), while `srcproof` pays a one-time ~1.7–2.1 s cold index on a 3,815-file repo (persisted in SQLite WAL thereafter) to unlock whole-repo call/state graphs, compiled Datalog taint/invariants, HRB program slicing/chopping, anti-mock test seam proof, cross-repo contracts, and deterministic Sentinel gates.
 
 ### Agent A/B Results (Claude Sonnet, `--permission-mode plan`, read-only)
 

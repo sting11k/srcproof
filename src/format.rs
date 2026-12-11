@@ -203,7 +203,7 @@ pub fn format_mcp_text(tool: &str, data: &Value) -> String {
                         if sk == "outline" {
                             let ol = &sec["outline"];
                             lines.push(format!(
-                                "## {} ({} lines, {} tokens) [outline, imports={}]",
+                                "## {} ({}L, {}t) [outline, imports={}]",
                                 ol["file"].as_str().unwrap_or(""),
                                 ol["total_lines"].as_u64().unwrap_or(0),
                                 fmt_tokens(ol["estimated_tokens"].as_u64().unwrap_or(0)),
@@ -211,23 +211,104 @@ pub fn format_mcp_text(tool: &str, data: &Value) -> String {
                             ));
                             if let Some(imps) = ol["imports_sample"].as_array() {
                                 if !imps.is_empty() {
-                                    let s: Vec<&str> = imps.iter().take(8).filter_map(|v| v.as_str()).collect();
+                                    // Shorten verbose package paths to leaf names so outline stays ultra-compact
+                                    let s: Vec<&str> = imps
+                                        .iter()
+                                        .take(10)
+                                        .filter_map(|v| v.as_str())
+                                        .map(|raw| {
+                                            if raw.contains('.') && !raw.starts_with('.') && !raw.contains('/') {
+                                                raw.rsplit('.').next().unwrap_or(raw)
+                                            } else {
+                                                raw
+                                            }
+                                        })
+                                        .collect();
                                     lines.push(format!("  imports: {}", s.join(", ")));
                                 }
                             }
                             if let Some(syms) = ol["symbols"].as_array() {
-                                for s in syms.iter().take(60) {
+                                // Compute common HTTP route prefix (>=2 segments) to avoid repeating long base paths
+                                let routes: Vec<&str> = syms
+                                    .iter()
+                                    .filter_map(|s| s["entrypoint"].get("route").and_then(|v| v.as_str()))
+                                    .collect();
+                                let common_route_prefix = if routes.len() >= 3 {
+                                    let first_segs: Vec<&str> = routes[0].split('/').filter(|x| !x.is_empty()).collect();
+                                    let mut shared = first_segs.len();
+                                    for r in &routes[1..] {
+                                        let segs: Vec<&str> = r.split('/').filter(|x| !x.is_empty()).collect();
+                                        let mut k = 0;
+                                        while k < shared && k < segs.len() && first_segs[k] == segs[k] {
+                                            k += 1;
+                                        }
+                                        shared = k;
+                                    }
+                                    if shared >= 2 {
+                                        let pref = format!("/{}", first_segs[..shared].join("/"));
+                                        lines.push(format!("  base_route: {pref}"));
+                                        Some(pref)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+
+                                // Group compact state fields on one line per container; indent callables under their type
+                                let mut cur_type: Option<&str> = None;
+                                let mut pending_fields: Vec<&str> = Vec::new();
+                                let flush_fields = |fields: &mut Vec<&str>, out: &mut Vec<String>| {
+                                    if !fields.is_empty() {
+                                        let shown: Vec<&str> = fields.iter().take(8).copied().collect();
+                                        let more = if fields.len() > 8 {
+                                            format!(" (+{} more)", fields.len() - 8)
+                                        } else {
+                                            String::new()
+                                        };
+                                        out.push(format!("    fields({}): {}{}", fields.len(), shown.join(", "), more));
+                                        fields.clear();
+                                    }
+                                };
+
+                                for s in syms.iter().take(65) {
+                                    let kind = s["kind"].as_str().unwrap_or("");
+                                    let qn = s["qualified_name"].as_str().unwrap_or("");
+                                    let short_name = s["name"].as_str().unwrap_or(qn);
+                                    if kind == "state" {
+                                        pending_fields.push(short_name);
+                                        continue;
+                                    }
+                                    flush_fields(&mut pending_fields, &mut lines);
+                                    if kind == "type" {
+                                        cur_type = Some(short_name);
+                                        lines.push(format!(
+                                            "  [{}-{}] type {} ({}t)",
+                                            s["lines"][0].as_u64().unwrap_or(0),
+                                            s["lines"][1].as_u64().unwrap_or(0),
+                                            short_name,
+                                            fmt_tokens(s["estimated_tokens"].as_u64().unwrap_or(0)),
+                                        ));
+                                        continue;
+                                    }
+                                    let display_name = match cur_type {
+                                        Some(ct) if qn.starts_with(&format!("{ct}.")) || qn.starts_with(&format!("{ct}::")) => short_name,
+                                        _ => qn,
+                                    };
+                                    let indent = if display_name == short_name && cur_type.is_some() { "    " } else { "  " };
                                     let mut tags = Vec::new();
                                     if let Some(ep) = s["entrypoint"].as_object() {
-                                        tags.push(format!(
-                                            "{} {}",
-                                            ep.get("method").and_then(|v| v.as_str()).unwrap_or("EP"),
-                                            ep.get("route").and_then(|v| v.as_str()).unwrap_or("")
-                                        ));
+                                        let m = ep.get("method").and_then(|v| v.as_str()).unwrap_or("EP");
+                                        let raw_r = ep.get("route").and_then(|v| v.as_str()).unwrap_or("");
+                                        let r = match common_route_prefix.as_deref() {
+                                            Some(pref) => raw_r.strip_prefix(pref).filter(|x| !x.is_empty()).unwrap_or("/"),
+                                            None => raw_r,
+                                        };
+                                        tags.push(format!("{m} {r}"));
                                     }
                                     if let Some(gs) = s["guards"].as_array() {
                                         if !gs.is_empty() {
-                                            tags.push(format!("guards={}", gs.len()));
+                                            tags.push(format!("g={}", gs.len()));
                                         }
                                     }
                                     let tag_str = if tags.is_empty() {
@@ -235,16 +316,18 @@ pub fn format_mcp_text(tool: &str, data: &Value) -> String {
                                     } else {
                                         format!(" [{}]", tags.join(" | "))
                                     };
+                                    let kind_prefix = if kind == "callable" { "" } else { kind };
+                                    let kp = if kind_prefix.is_empty() { String::new() } else { format!("{kind_prefix} ") };
                                     lines.push(format!(
-                                        "  [{}-{}] {:8} {} ({}t){}",
+                                        "{indent}[{}-{}] {kp}{} ({}t){}",
                                         s["lines"][0].as_u64().unwrap_or(0),
                                         s["lines"][1].as_u64().unwrap_or(0),
-                                        s["kind"].as_str().unwrap_or(""),
-                                        s["qualified_name"].as_str().unwrap_or(""),
+                                        display_name,
                                         fmt_tokens(s["estimated_tokens"].as_u64().unwrap_or(0)),
                                         tag_str,
                                     ));
                                 }
+                                flush_fields(&mut pending_fields, &mut lines);
                             }
                         } else {
                             let enc = sec["enclosing_symbol"]["qualified_name"].as_str().unwrap_or("");
