@@ -1866,3 +1866,228 @@ public class WorkerListener {
         "Dynamic URI.create(certUrl.trim()) from @KafkaListener MUST be caught as ssrf_dynamic_url: {findings:?}"
     );
 }
+
+// =========================================================================
+// 11. Semble + srcproof Grounded Semantic Search, find_related Parity Alerts,
+//     Hybrid RRF Fusion, Graceful Fallback, and Persistent MCP Sidecar
+// =========================================================================
+#[cfg(unix)]
+#[test]
+fn test_semble_grounded_semantic_hybrid_parity_and_mcp_sidecar() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let bin_dir = TempDir::new().unwrap();
+    let root = repo.path();
+
+    write_rel(
+        root,
+        "src/main/java/demo/OrderController.java",
+        r#"package demo;
+import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+@RequestMapping("/api/orders")
+public class OrderController {
+    private final OrderService svc;
+    public OrderController(OrderService svc) { this.svc = svc; }
+
+    @PostMapping("/approve")
+    @PreAuthorize("hasAuthority('ORDER_APPROVE')")
+    public String approveOrder(String id) {
+        return svc.approve(id);
+    }
+
+    @PostMapping("/send-back")
+    public String sendBackOrder(String id) {
+        return svc.sendBack(id);
+    }
+}
+"#,
+    );
+
+    write_rel(
+        root,
+        "src/main/java/demo/OrderService.java",
+        r#"package demo;
+import org.springframework.transaction.annotation.Transactional;
+
+public class OrderService {
+    @Transactional
+    public String approve(String id) {
+        return "approved:" + id;
+    }
+
+    public String sendBack(String id) {
+        return "returned:" + id;
+    }
+}
+"#,
+    );
+
+    write_rel(
+        root,
+        "src/test/java/demo/OrderControllerTest.java",
+        r#"package demo;
+public class OrderControllerTest {
+    public void testSendBack() {
+        new OrderController(new OrderService()).sendBackOrder("1");
+    }
+}
+"#,
+    );
+
+    // Offline deterministic mock semble supporting BOTH CLI (`search`/`find-related`) AND MCP JSON-RPC stdio!
+    let mock_semble = bin_dir.path().join("mock-semble.py");
+    fs::write(
+        &mock_semble,
+        r#"#!/usr/bin/env python3
+import sys, json
+
+HITS = {
+    "results": [
+        {"file_path": "src/main/java/demo/OrderController.java", "start_line": 12, "end_line": 14, "score": 0.042},
+        {"file_path": "src/main/java/demo/OrderController.java", "start_line": 13, "end_line": 15, "score": 0.031},
+        {"file_path": "src/main/java/demo/OrderController.java", "start_line": 18, "end_line": 20, "score": 0.039},
+        {"file_path": "src/test/java/demo/OrderControllerTest.java", "start_line": 3, "end_line": 5, "score": 0.040}
+    ]
+}
+
+if len(sys.argv) > 1 and sys.argv[1] in ("search", "find-related"):
+    print(json.dumps(HITS))
+    sys.exit(0)
+
+# MCP JSON-RPC stdio server mode
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    req = json.loads(raw)
+    m = req.get("method", "")
+    if m == "notifications/initialized":
+        continue
+    rid = req.get("id")
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "mock-semble", "version": "0.9.0"}}}
+    elif m == "tools/call":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": json.dumps(HITS)}]}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": m}}
+    print(json.dumps(resp), flush=True)
+"#,
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&mock_semble).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&mock_semble, perms).unwrap();
+
+    let r = root.to_str().unwrap();
+    let mock_bin = mock_semble.to_str().unwrap();
+
+    // 1. CLI mode='semantic' search: grounds chunks -> deduplicates 2 overlapping chunks in approveOrder -> catches GUARD_ASYMMETRY!
+    let out = Command::new(srcproof_bin())
+        .args(["explore", "order approval workflow", "--root", r, "--mode", "semantic"])
+        .env("SRCPROOF_CACHE_DIR", cache.path())
+        .env("SRCPROOF_SEMBLE_BIN", mock_bin)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "semantic CLI failed: {}", String::from_utf8_lossy(&out.stderr));
+    let sem: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(sem["mode"], "semantic");
+    assert_eq!(sem["backend"], "semble-cli");
+    assert_eq!(sem["raw_hits_total"], 4);
+    assert_eq!(sem["grounded_hits_total"], 3, "2 overlapping chunks in approveOrder must dedup to 1: {sem}");
+    let hits = sem["grounded_hits"].as_array().unwrap();
+    // Production endpoints must outrank test chunk despite raw score 0.040
+    assert_eq!(hits[0]["qualified_name"], "OrderController.approveOrder");
+    assert_eq!(hits[0]["chunk_hits"], 2);
+    assert_eq!(hits[0]["guard_count"], 1);
+    assert_eq!(hits[1]["qualified_name"], "OrderController.sendBackOrder");
+    assert_eq!(hits[1]["guard_count"], 0);
+    assert!(
+        sem["parity_alerts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a.as_str().unwrap_or("").contains("GUARD_ASYMMETRY") && a.as_str().unwrap_or("").contains("sendBackOrder")),
+        "grounded semantic search MUST flag GUARD_ASYMMETRY on unguarded sibling endpoint: {sem}"
+    );
+    assert!(
+        sem["next_actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a.as_str().unwrap_or("").contains("mode=\"compare\"")),
+        "GUARD_ASYMMETRY should recommend srcproof_read mode='compare': {sem}"
+    );
+
+    // 2. CLI mode='hybrid': RRF fusion combining structural find + semble semantic!
+    let out_hyb = Command::new(srcproof_bin())
+        .args(["explore", "approve", "--root", r, "--mode", "hybrid"])
+        .env("SRCPROOF_CACHE_DIR", cache.path())
+        .env("SRCPROOF_SEMBLE_BIN", mock_bin)
+        .output()
+        .unwrap();
+    assert!(out_hyb.status.success());
+    let hyb: Value = serde_json::from_slice(&out_hyb.stdout).unwrap();
+    assert_eq!(hyb["mode"], "hybrid");
+    assert_eq!(hyb["fusion"]["method"], "rrf_k60");
+    assert!(hyb["fusion"]["both"].as_u64().unwrap_or(0) >= 1, "approveOrder should appear in both structural & semantic: {hyb}");
+    assert!(hyb["fusion"]["semantic_only"].as_u64().unwrap_or(0) >= 1, "sendBackOrder should surface as semantic_only: {hyb}");
+
+    // 3. Graceful degradation when SRCPROOF_SEMBLE_BIN=none
+    let out_none = Command::new(srcproof_bin())
+        .args(["explore", "approve", "--root", r, "--mode", "hybrid"])
+        .env("SRCPROOF_CACHE_DIR", cache.path())
+        .env("SRCPROOF_SEMBLE_BIN", "none")
+        .output()
+        .unwrap();
+    assert!(out_none.status.success());
+    let hyb_none: Value = serde_json::from_slice(&out_none.stdout).unwrap();
+    assert_eq!(hyb_none["backend"], "structural-fallback");
+    assert!(hyb_none["grounded_hits_total"].as_u64().unwrap_or(0) >= 1);
+
+    // 4. Persistent MCP sidecar roundtrip (`srcproof mcp` -> `srcproof_explore mode=semantic` uses `backend=semble-mcp` and shuts down cleanly!)
+    let mut child = Command::new(srcproof_bin())
+        .arg("mcp")
+        .env("SRCPROOF_CACHE_DIR", cache.path())
+        .env("SRCPROOF_SEMBLE_BIN", mock_bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"srcproof_explore","arguments":{"root":r,"mode":"semantic","file":"src/main/java/demo/OrderController.java","line":13}}}),
+    ];
+    for req in &reqs {
+        writeln!(stdin, "{}", serde_json::to_string(req).unwrap()).unwrap();
+    }
+    stdin.flush().unwrap();
+    drop(stdin); // Triggers clean EOF shutdown of BOTH srcproof and mock-semble sidecar!
+
+    let mut line = String::new();
+    let mut found_mcp_backend = false;
+    while reader.read_line(&mut line).unwrap() > 0 {
+        let v: Value = serde_json::from_str(line.trim()).unwrap();
+        if v["id"] == 2 {
+            let txt = v["result"]["content"][0]["text"].as_str().unwrap_or("");
+            assert!(txt.contains("backend=semble-mcp"), "MCP server mode should use persistent semble-mcp sidecar: {txt}");
+            assert!(txt.contains("GUARD_ASYMMETRY"), "Compact text should surface GUARD_ASYMMETRY: {txt}");
+            assert!(txt.contains("UNGUARDED!"), "Compact text should flag UNGUARDED! endpoint: {txt}");
+            found_mcp_backend = true;
+        }
+        line.clear();
+    }
+    assert!(found_mcp_backend, "expected MCP tools/call response id=2");
+    let status = child.wait().unwrap();
+    assert!(status.success(), "srcproof mcp + semble sidecar must exit cleanly on EOF");
+}

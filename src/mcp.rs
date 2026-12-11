@@ -7,6 +7,7 @@ use crate::queries::{
     query_snapshot_status, query_symbol_context, query_test_proof,
 };
 use crate::read::query_read;
+use crate::semble::{enable_persistent_semble, shutdown_semble_sidecar};
 use crate::sentinel::{EvidenceTokenSummary, evaluate_sentinel_gate, issue_evidence_token};
 use crate::taint::query_taint;
 use crate::verify::run_idempotent_verify;
@@ -65,14 +66,17 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "srcproof_explore",
-            "description": "Fast graph-backed workspace orientation & fuzzy discovery: `overview` (directory skeleton with ~token estimates, hotspots & group deps), `find` (ranked symbol/route/file search with cross-convention & typo-tolerant `Did you mean` and role filters), and `access` (field/state/member reads & writes with enclosing owner attribution).",
+            "description": "Fast graph-backed workspace orientation, fuzzy discovery & grounded semantic search: `overview` (directory skeleton with ~token estimates, hotspots & group deps), `find` (ranked symbol/route/file search with cross-convention & typo-tolerant `Did you mean` and role filters), `access` (field/state/member reads & writes with enclosing owner attribution), `semantic` (optional `semble` neural+Shimmer search or `find_related` via `file`+`line`, grounded into AST symbols, ~tokens, HTTP routes, auth guards, @Transactional, callers/callees & parity alerts), and `hybrid` (parallel RRF fusion of structural `find` + `semble` semantic).",
             "annotations": ro_ann(),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "root": { "type": "string" },
-                    "mode": { "type": "string", "enum": ["overview", "find", "access"] },
-                    "query": { "type": "string", "description": "Symbol, route fragment, filename, or field/member name (omit for overview)." },
+                    "mode": { "type": "string", "enum": ["overview", "find", "access", "semantic", "hybrid"] },
+                    "query": { "type": "string", "description": "Symbol, route fragment, filename, field name, or natural-language concept query (omit for overview or file+line find_related)." },
+                    "file": { "type": "string", "description": "Optional relative file path for `mode: 'semantic'` find_related (paired with `line`) to find similar sibling implementations and surface guard/tx parity asymmetries." },
+                    "line": { "type": "number", "description": "Optional 1-indexed line number for `mode: 'semantic'` find_related (paired with `file`)." },
+                    "content": { "type": "string", "enum": ["code", "docs", "config", "all"], "description": "Optional content scope for `semantic`/`hybrid` modes (default: code)." },
                     "scope": { "type": "string", "description": "Optional directory prefix filter." },
                     "role": { "type": "string", "enum": ["controller", "service", "repo", "entity", "route", "test", "callable", "type", "state"] },
                     "depth": { "type": "number", "description": "Directory grouping depth for overview (default 2, range 1-5)." },
@@ -383,6 +387,9 @@ pub fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
             s_opt(args, "query"),
             s_opt(args, "scope"),
             s_opt(args, "role"),
+            s_opt(args, "file"),
+            u32_opt(args, "line"),
+            s_opt(args, "content"),
             u_opt(args, "depth").unwrap_or(2),
             u_opt(args, "max_items").unwrap_or(25),
             true,
@@ -638,20 +645,25 @@ pub fn handle_jsonrpc(req: &Value) -> Option<Value> {
 }
 
 pub fn run_mcp_stdio_loop() -> Result<()> {
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
-    for line_res in stdin.lock().lines() {
-        let line = line_res?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(req) = serde_json::from_str::<Value>(trimmed) {
-            if let Some(resp) = handle_jsonrpc(&req) {
-                writeln!(stdout, "{}", serde_json::to_string(&resp)?)?;
-                stdout.flush()?;
+    enable_persistent_semble();
+    let res = (|| -> Result<()> {
+        let stdin = io::stdin();
+        let mut stdout = io::stdout();
+        for line_res in stdin.lock().lines() {
+            let line = line_res?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(req) = serde_json::from_str::<Value>(trimmed) {
+                if let Some(resp) = handle_jsonrpc(&req) {
+                    writeln!(stdout, "{}", serde_json::to_string(&resp)?)?;
+                    stdout.flush()?;
+                }
             }
         }
-    }
-    Ok(())
+        Ok(())
+    })();
+    shutdown_semble_sidecar();
+    res
 }

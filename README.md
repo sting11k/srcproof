@@ -15,9 +15,10 @@
   - **CFG-backed Flow Map** (`entry`/`decision`/`loop`/`return`/`throw` + `writes`/`reads`/`calls`) built directly from `CallablePdg`.
   - **In-process `git_ref` reading** via `gix` (read historical blobs, AST outlines, and CFG Flow Maps at any commit — including deleted files — with zero `git show` subprocesses).
   - **2-target Structural Compare** (`mode: "compare"`) exposing `GUARD_ASYMMETRY`, `TX_ASYMMETRY`, and `BOUNDARY_ASYMMETRY`.
-- **Graph-Backed Exploration, Fuzzy Search & Member Access (`srcproof_explore`):**
+- **Graph-Backed Exploration, Fuzzy Search, Grounded Semantic/Hybrid Retrieval & Member Access (`srcproof_explore`):**
   - Directory `overview` with `~token` estimates, production fan-in hotspots, and inter-directory import edges.
   - Tiered symbol/route/file `find` with cross-convention & Damerau-Levenshtein typo-tolerant `Did you mean` + semantic role filters (`controller`, `service`, `repo`, `entity`, `route`, `test`).
+  - **Optional [`semble`](https://github.com/MinishLab/semble) Semantic Sidecar (`mode: "semantic"` & `mode: "hybrid"`):** zero mandatory dependencies — when `semble` is installed, `srcproof mcp` lazily keeps a persistent `semble` MCP stdio sidecar warm (**~4–17 ms** semantic queries), runs retrieval in parallel with graph loading, deduplicates chunks per enclosing AST symbol, attaches `~tokens`, HTTP routes, auth guards (`g=1` vs `UNGUARDED!`), `@Transactional`, execution boundaries (`!tx_swallowed_exception`), and callers/callees, merges structural + semantic results via **Reciprocal Rank Fusion (`rrf_k60`)**, and supports `file`+`line` `find_related` sibling scans with automatic **`GUARD_ASYMMETRY` / `TX_ASYMMETRY`** parity alerts.
   - Field/state/member `access` attribution combining indexed `StateEdge` facts with parallel lexical owner scanning.
 - **True CFG + Cooper-Harvey-Kennedy Post-Dominator CDG + HRB 2-Pass Slicing & Chopping (`srcproof_slice`, `srcproof_chop`):**
   - Field-sensitive intra-procedural PDG + Horwitz-Reps-Binkley 2-pass context-sensitive inter-procedural slicing and source-to-sink program chopping across files.
@@ -69,6 +70,8 @@ See [integrations/mcp.template.json](integrations/mcp.template.json), [integrati
 srcproof --version
 srcproof explore --root . --mode overview --depth 2 --compact
 srcproof explore send_back_endorsment --root . --compact
+srcproof explore "refund approval workflow" --root . --mode semantic --compact
+srcproof explore approveOrder --root . --mode hybrid --compact
 
 # Smart outline, hard-budgeted batch read + CFG Flow Map, historical git_ref, or 2-target compare
 srcproof read src/OrderController.java --root . --compact
@@ -98,6 +101,7 @@ Measured on a real production 3,815-file Spring Boot Java backend + 917-file Vue
 |---|---:|---|
 | Cold index (3,815 Java files / 917 TS+Vue files) | **1.7 s / 154 ms** | Zero JVM, zero WASM, `mimalloc` + `rayon` |
 | Warm `status` / `explore overview` (917f) / `explore find` (3,815f) | **16 ms / 15 ms / 21 ms** | Git fast-path + in-memory LRU + `OnceLock` search index |
+| `explore semantic` / `find_related` / `hybrid` RRF (3,815f, warm MCP) | **29 ms / 29 ms / 33 ms** | Parallel graph + persistent `semble` MCP sidecar (`4–17 ms` neural+Shimmer) grounded in AST/guards/tx |
 | `read` outline / historical `git_ref` Flow Map / `compare` | **1.9 ms / 2.2 ms / 31 ms** | Zero-graph single-file fast path + pure-Rust `gix` blob AST/CFG (CLI: `7.1 ms` / `5.6 ms`) |
 | `read` method + CFG Flow Map (`1,400L` service) / 3-method batch | **9.5 ms / 27 ms** | CLI: `12.9 ms`; 3-method batch **~1,921 tokens** vs ~38,510 raw (**-95.0%**) |
 | 8-hop `chop` across 4 files / `taint` (3,815f) / `gate` | **37 ms / 62 ms / 16 ms** | HRB 2-pass PDG / compiled `ascent!` Datalog / BLAKE3 ledger |

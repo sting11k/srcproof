@@ -477,6 +477,98 @@ pub fn format_mcp_text(tool: &str, data: &Value) -> String {
                         ));
                     }
                 }
+            } else if mode == "semantic" || mode == "hybrid" {
+                let backend = data["backend"].as_str().unwrap_or("semble");
+                let sem_ms = data["semble_elapsed_ms"]
+                    .as_u64()
+                    .map(|ms| format!(" {ms}ms"))
+                    .unwrap_or_default();
+                let fusion_note = if mode == "hybrid" {
+                    format!(
+                        " both={} struct={} sem={}",
+                        data["fusion"]["both"].as_u64().unwrap_or(0),
+                        data["fusion"]["structural_only"].as_u64().unwrap_or(0),
+                        data["fusion"]["semantic_only"].as_u64().unwrap_or(0),
+                    )
+                } else {
+                    String::new()
+                };
+                lines.push(format!(
+                    "# explore {mode} \"{}\" scope={} hits={} backend={backend}{sem_ms}{fusion_note}",
+                    data["query"].as_str().unwrap_or(""),
+                    data["scope"].as_str().unwrap_or("."),
+                    data["grounded_hits_total"].as_u64().unwrap_or(0),
+                ));
+                if let Some(err) = data["error"].as_str() {
+                    lines.push(format!("! {err}"));
+                }
+                if let Some(reason) = data["semble_fallback_reason"].as_str() {
+                    lines.push(format!("! semble unavailable ({reason}); showing structural hits only"));
+                }
+                if let Some(alerts) = data["parity_alerts"].as_array().filter(|a| !a.is_empty()) {
+                    lines.push("## parity_alerts".to_string());
+                    for a in alerts {
+                        if let Some(s) = a.as_str() {
+                            lines.push(format!("  ! {s}"));
+                        }
+                    }
+                }
+                if let Some(hits) = data["grounded_hits"].as_array().filter(|a| !a.is_empty()) {
+                    lines.push("## grounded_hits".to_string());
+                    for (idx, h) in hits.iter().enumerate() {
+                        let src = h["source"].as_str().unwrap_or("semantic");
+                        let kind = h["kind"].as_str().unwrap_or("callable");
+                        let qn = h["qualified_name"].as_str().unwrap_or("");
+                        let file = h["file"].as_str().unwrap_or("");
+                        let l0 = h["lines"][0].as_u64().unwrap_or(0);
+                        let l1 = h["lines"][1].as_u64().unwrap_or(0);
+                        let toks = fmt_tokens(h["estimated_tokens"].as_u64().unwrap_or(0));
+                        let pc = h["prod_callers"].as_u64().unwrap_or(0);
+                        let tc = h["test_callers"].as_u64().unwrap_or(0);
+                        let cal = h["callees"].as_u64().unwrap_or(0);
+                        let g = h["guard_count"].as_u64().unwrap_or(0);
+                        let tx = h["has_tx"].as_bool().unwrap_or(false);
+                        let is_test = h["is_test"].as_bool().unwrap_or(false);
+                        let mut tags = Vec::new();
+                        if let Some(ep) = h["entrypoint"].as_object() {
+                            let m = ep.get("method").and_then(|v| v.as_str()).unwrap_or("EP");
+                            let r = ep.get("route").and_then(|v| v.as_str()).unwrap_or("");
+                            tags.push(format!("{m} {r}"));
+                            if g > 0 {
+                                tags.push(format!("g={g}"));
+                            } else {
+                                tags.push("UNGUARDED!".to_string());
+                            }
+                        } else if g > 0 {
+                            tags.push(format!("g={g}"));
+                        }
+                        if tx {
+                            tags.push("@Tx".to_string());
+                        }
+                        if is_test {
+                            tags.push("test".to_string());
+                        }
+                        if let Some(bs) = h["boundaries"].as_array().filter(|a| !a.is_empty()) {
+                            let b_list: Vec<&str> = bs.iter().filter_map(|v| v.as_str()).collect();
+                            tags.push(format!("!{}", b_list.join(",")));
+                        }
+                        let tag_str = if tags.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" [{}]", tags.join(" | "))
+                        };
+                        let chunks = h["chunk_hits"].as_u64().unwrap_or(0);
+                        let chunk_note = if chunks > 1 { format!(", {chunks} chunks") } else { String::new() };
+                        let rt = h["read_target"].as_str().unwrap_or("");
+                        lines.push(format!(
+                            "  {}. [{src} | {kind}] {qn} @ {file}:L{l0}-{l1} ({toks}t, callers={pc}/{tc}, callees={cal}{chunk_note}){tag_str} -> {rt}",
+                            idx + 1,
+                        ));
+                    }
+                }
+                if let Some(hint) = data["hint"].as_str() {
+                    lines.push(format!("> {hint}"));
+                }
             } else {
                 lines.push(format!(
                     "# explore find \"{}\" scope={} symbols={} files={}",
@@ -531,6 +623,9 @@ pub fn format_mcp_text(tool: &str, data: &Value) -> String {
                         })
                         .collect();
                     lines.push(format!("> Did you mean: {}", sugs.join(", ")));
+                }
+                if let Some(hint) = data["hint"].as_str() {
+                    lines.push(format!("> {hint}"));
                 }
             }
             append_evidence_footer(&mut lines, tool, data);

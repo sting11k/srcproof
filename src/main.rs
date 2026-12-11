@@ -12,6 +12,7 @@ mod policy;
 mod queries;
 mod read;
 mod semantic_diff;
+mod semble;
 mod sentinel;
 mod snapshot;
 mod sql;
@@ -49,7 +50,7 @@ Modes:
 Commands:
   status          --root <dir>
   read            --root <dir> --targets <f[:sym|range],...> [--mode auto|outline|code|flow_map|compare] [--flow-map] [--budget-tokens <n>] [--context-lines <n>] [--git-ref <ref>]
-  explore         --root <dir> [--mode overview|find|access] [--query <q>] [--scope <dir>] [--role <r>] [--depth <n>] [--max-items <n>]
+  explore         --root <dir> [--mode overview|find|access|semantic|hybrid] [--query <q>] [--file <rel> --line <n>] [--content code|docs|config|all] [--scope <dir>] [--role <r>] [--depth <n>] [--max-items <n>]
   symbol-context  --root <dir> --symbol <name> [--file <rel>] [--max-items <n>]
   diff-impact     --root <dir> [--base-ref <r>] [--head-ref <r>] [--depth <n>]
   slice           --root <dir> --file <rel> [--line <n>] [--symbol <name>] [--direction backward|forward|both] [--depth <0-3>]
