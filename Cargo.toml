@@ -14,10 +14,11 @@ name = "srcproof"
 path = "src/main.rs"
 
 [dependencies]
-# Core runtime, parallelism, hashing, walking
+# Core runtime, parallelism, hashing, compression, walking
 anyhow = "1"
 blake3 = "1.8"
 dirs = "6"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 ignore = "0.4"
 rayon = "1.10"
 regex = "1"

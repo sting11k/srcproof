@@ -4,13 +4,69 @@ use crate::types::{
     SymbolNode, TestAssertionFact, UnresolvedCall,
 };
 use anyhow::{Context, Result};
+use flate2::Compression;
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
+use rayon::prelude::*;
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, params};
 use rustc_hash::FxHashMap;
+use serde_json::{Value, json};
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const ENGINE_VERSION: &str = "srcproof-0.1.0";
+pub const ENGINE_VERSION: &str = "srcproof-0.1.1";
+const DEFAULT_MAX_CACHED_SNAPSHOTS: usize = 6;
+const DEFAULT_MAX_FILE_EXTRACTS: usize = 15_000;
+const LEGACY_EXTRACT_GRACE_MS: i64 = 3_600_000; // 1h grace so older running seats finish cleanly
+const ZLIB_MAGIC: &[u8; 2] = b"Z1";
+
+fn max_cached_snapshots() -> usize {
+    std::env::var("SRCPROOF_MAX_CACHE_SNAPSHOTS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 64))
+        .unwrap_or(DEFAULT_MAX_CACHED_SNAPSHOTS)
+}
+
+fn compress_extract_payload(json: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity((json.len() / 6).max(64));
+    out.extend_from_slice(ZLIB_MAGIC);
+    let mut enc = ZlibEncoder::new(out, Compression::fast());
+    if enc.write_all(json.as_bytes()).is_ok() {
+        if let Ok(finished) = enc.finish() {
+            return finished;
+        }
+    }
+    json.as_bytes().to_vec()
+}
+
+fn decompress_extract_bytes(raw: &[u8]) -> Option<String> {
+    if raw.len() >= 2 && &raw[..2] == ZLIB_MAGIC {
+        let mut dec = ZlibDecoder::new(&raw[2..]);
+        let mut s = String::new();
+        dec.read_to_string(&mut s).ok()?;
+        Some(s)
+    } else {
+        std::str::from_utf8(raw).ok().map(ToString::to_string)
+    }
+}
+
+const FACT_TABLES: [&str; 11] = [
+    "fact_files",
+    "fact_symbols",
+    "fact_calls",
+    "fact_imports",
+    "fact_states",
+    "fact_mocks",
+    "fact_unresolved",
+    "fact_exec_boundaries",
+    "fact_test_assertions",
+    "fact_security_rules",
+    "fact_http_clients",
+];
 
 pub fn default_cache_path() -> PathBuf {
     if let Ok(dir) = std::env::var("SRCPROOF_CACHE_DIR") {
@@ -52,12 +108,15 @@ impl SrcproofCache {
             fs::create_dir_all(parent).with_context(|| format!("create cache dir {}", parent.display()))?;
         }
         let conn = Connection::open(&p).with_context(|| format!("open sqlite {}", p.display()))?;
+        let _ = conn.busy_timeout(Duration::from_millis(10_000));
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA temp_store = MEMORY;
             PRAGMA cache_size = -32000;
+            PRAGMA auto_vacuum = INCREMENTAL;
+            PRAGMA wal_autocheckpoint = 1000;
 
             CREATE TABLE IF NOT EXISTS git_snapshot_index (
                 git_key TEXT PRIMARY KEY,
@@ -468,7 +527,125 @@ impl SrcproofCache {
         }
 
         tx.commit()?;
+        let _ = self.prune_old_snapshots(Some(fingerprint), max_cached_snapshots(), false);
         Ok(())
+    }
+
+    pub fn prune_old_snapshots(
+        &mut self,
+        keep_fingerprint: Option<&str>,
+        max_snapshots: usize,
+        purge_old_versions_immediately: bool,
+    ) -> Result<(usize, usize)> {
+        let max_keep = max_snapshots.max(1);
+        let stale_fps: Vec<String> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT fingerprint, engine_version FROM snapshot_meta ORDER BY updated_at DESC",
+            )?;
+            let all_fps: Vec<(String, String)> = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .flatten()
+                .collect();
+            let mut kept = 0usize;
+            let mut to_drop = Vec::new();
+            for (fp, ev) in all_fps {
+                if purge_old_versions_immediately && ev != ENGINE_VERSION && keep_fingerprint != Some(fp.as_str()) {
+                    to_drop.push(fp);
+                    continue;
+                }
+                if keep_fingerprint == Some(fp.as_str()) {
+                    kept += 1;
+                    continue;
+                }
+                if kept < max_keep {
+                    kept += 1;
+                } else {
+                    to_drop.push(fp);
+                }
+            }
+            to_drop
+        };
+
+        let mut dropped_snaps = 0usize;
+        let mut dropped_extracts = 0usize;
+        let now = now_ms();
+        let tx = self.conn.transaction()?;
+        for fp in &stale_fps {
+            for tbl in FACT_TABLES {
+                tx.execute(&format!("DELETE FROM {tbl} WHERE fingerprint = ?1"), params![fp])?;
+            }
+            tx.execute("DELETE FROM snapshot_meta WHERE fingerprint = ?1", params![fp])?;
+            tx.execute("DELETE FROM git_snapshot_index WHERE fingerprint = ?1", params![fp])?;
+            dropped_snaps += 1;
+        }
+        tx.execute(
+            "DELETE FROM git_snapshot_index WHERE fingerprint NOT IN (SELECT fingerprint FROM snapshot_meta)",
+            [],
+        )?;
+
+        if purge_old_versions_immediately {
+            dropped_extracts += tx.execute(
+                "DELETE FROM file_extract_cache WHERE engine_version != ?1",
+                params![ENGINE_VERSION],
+            )?;
+        } else {
+            let cutoff = now.saturating_sub(LEGACY_EXTRACT_GRACE_MS);
+            dropped_extracts += tx.execute(
+                "DELETE FROM file_extract_cache WHERE engine_version != ?1 AND updated_at < ?2",
+                params![ENGINE_VERSION, cutoff],
+            )?;
+        }
+
+        let cur_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM file_extract_cache WHERE engine_version = ?1",
+            params![ENGINE_VERSION],
+            |r| r.get(0),
+        )?;
+        if cur_count as usize > DEFAULT_MAX_FILE_EXTRACTS {
+            let excess = (cur_count as usize) - DEFAULT_MAX_FILE_EXTRACTS;
+            dropped_extracts += tx.execute(
+                "DELETE FROM file_extract_cache WHERE rowid IN (
+                    SELECT rowid FROM file_extract_cache WHERE engine_version = ?1
+                    ORDER BY updated_at ASC LIMIT ?2
+                )",
+                params![ENGINE_VERSION, excess as i64],
+            )?;
+        }
+        tx.commit()?;
+
+        if dropped_snaps > 0 || dropped_extracts > 0 {
+            let _ = self.conn.execute_batch("PRAGMA incremental_vacuum(2000);");
+        }
+        Ok((dropped_snaps, dropped_extracts))
+    }
+
+    pub fn run_cache_gc(&mut self, keep_snapshots: usize, purge_old_versions: bool) -> Result<Value> {
+        let p = PathBuf::from(&self.path);
+        let before_bytes = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+        let (dropped_snaps, dropped_extracts) =
+            self.prune_old_snapshots(None, keep_snapshots.max(1), purge_old_versions)?;
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
+        let after_bytes = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+        let snaps_kept: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM snapshot_meta", [], |r| r.get(0))
+            .unwrap_or(0);
+        let extracts_kept: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM file_extract_cache", [], |r| r.get(0))
+            .unwrap_or(0);
+        let to_mb = |b: u64| ((b as f64) / 1_048_576.0 * 100.0).round() / 100.0;
+        Ok(json!({
+            "path": self.path,
+            "engine_version": ENGINE_VERSION,
+            "before_mb": to_mb(before_bytes),
+            "after_mb": to_mb(after_bytes),
+            "reclaimed_mb": to_mb(before_bytes.saturating_sub(after_bytes)),
+            "snapshots_evicted": dropped_snaps,
+            "snapshots_kept": snaps_kept,
+            "extracts_evicted": dropped_extracts,
+            "extracts_kept": extracts_kept,
+        }))
     }
 
     fn row_to_symbol(r: &rusqlite::Row<'_>) -> rusqlite::Result<SymbolNode> {
@@ -936,33 +1113,56 @@ impl SrcproofCache {
         Ok(())
     }
 
-    // --- Incremental Per-File Blake3 Extract Cache ---
-    pub fn load_file_extracts(&self, lang: &str) -> FxHashMap<(String, String), String> {
-        let mut out = FxHashMap::default();
-        let Ok(mut stmt) = self.conn.prepare(
-            "SELECT rel_path, blob_sha, extract_json FROM file_extract_cache WHERE engine_version = ?1 AND lang = ?2",
-        ) else {
-            return out;
-        };
-        let Ok(rows) = stmt.query_map(params![ENGINE_VERSION, lang], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        }) else {
-            return out;
-        };
-        for row in rows.flatten() {
-            out.insert((row.0, row.1), row.2);
+    // --- Incremental Per-File Blake3 Extract Cache (Targeted + Zlib-rs Compressed) ---
+    pub fn load_file_extracts_for(
+        &self,
+        lang: &str,
+        needed: &[(String, String)],
+    ) -> FxHashMap<(String, String), String> {
+        if needed.is_empty() {
+            return FxHashMap::default();
         }
-        out
+        let mut raw_hits: Vec<(String, String, Vec<u8>)> = Vec::with_capacity(needed.len().min(4096));
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT extract_json FROM file_extract_cache
+             WHERE engine_version = ?1 AND lang = ?2 AND rel_path = ?3 AND blob_sha = ?4",
+        ) else {
+            return FxHashMap::default();
+        };
+        for (rel_path, blob_sha) in needed {
+            let res: rusqlite::Result<Option<Vec<u8>>> = stmt
+                .query_row(params![ENGINE_VERSION, lang, rel_path, blob_sha], |r| {
+                    match r.get_ref(0)? {
+                        ValueRef::Blob(b) => Ok(b.to_vec()),
+                        ValueRef::Text(t) => Ok(t.to_vec()),
+                        _ => Ok(Vec::new()),
+                    }
+                })
+                .optional();
+            if let Ok(Some(bytes)) = res {
+                if !bytes.is_empty() {
+                    raw_hits.push((rel_path.clone(), blob_sha.clone(), bytes));
+                }
+            }
+        }
+        drop(stmt);
+
+        raw_hits
+            .into_par_iter()
+            .filter_map(|(rp, sha, bytes)| {
+                decompress_extract_bytes(&bytes).map(|json| ((rp, sha), json))
+            })
+            .collect()
     }
 
     pub fn save_file_extracts(&mut self, lang: &str, entries: &[(String, String, String)]) -> Result<()> {
         if entries.is_empty() {
             return Ok(());
         }
+        let compressed: Vec<(&str, &str, Vec<u8>)> = entries
+            .par_iter()
+            .map(|(rp, sha, json)| (rp.as_str(), sha.as_str(), compress_extract_payload(json)))
+            .collect();
         let ts = now_ms();
         let tx = self.conn.transaction()?;
         {
@@ -970,8 +1170,8 @@ impl SrcproofCache {
                 "INSERT OR REPLACE INTO file_extract_cache (engine_version, lang, rel_path, blob_sha, extract_json, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
-            for (rel_path, blob_sha, json) in entries {
-                stmt.execute(params![ENGINE_VERSION, lang, rel_path, blob_sha, json, ts])?;
+            for (rel_path, blob_sha, blob) in &compressed {
+                stmt.execute(params![ENGINE_VERSION, lang, rel_path, blob_sha, blob, ts])?;
             }
         }
         tx.commit()?;

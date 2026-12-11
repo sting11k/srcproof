@@ -1165,22 +1165,33 @@ pub fn analyze_ts_vue_files(
         return;
     }
 
+    let needed_keys: Vec<(String, String)> = files
+        .iter()
+        .map(|fi| (fi.rel_path.clone(), fi.blob_sha.clone()))
+        .collect();
     let cached_map = cache
         .as_ref()
-        .map(|c| c.load_file_extracts("ts_vue"))
+        .map(|c| c.load_file_extracts_for("ts_vue", &needed_keys))
         .unwrap_or_default();
 
-    let mut extracts_opt: Vec<Option<TsFileExtract>> = (0..files.len()).map(|_| None).collect();
+    let mut extracts_opt: Vec<Option<TsFileExtract>> = files
+        .par_iter()
+        .map(|fi| {
+            cached_map
+                .get(&(fi.rel_path.clone(), fi.blob_sha.clone()))
+                .and_then(|raw_json| serde_json::from_str::<TsFileExtract>(raw_json).ok())
+                .map(|mut ex| {
+                    ex.abs_path = fi.abs_path.clone();
+                    ex
+                })
+        })
+        .collect();
+
     let mut to_parse: Vec<(usize, &DiscoveredFile)> = Vec::new();
     for (i, fi) in files.iter().enumerate() {
-        if let Some(raw_json) = cached_map.get(&(fi.rel_path.clone(), fi.blob_sha.clone())) {
-            if let Ok(mut ex) = serde_json::from_str::<TsFileExtract>(raw_json) {
-                ex.abs_path = fi.abs_path.clone();
-                extracts_opt[i] = Some(ex);
-                continue;
-            }
+        if extracts_opt[i].is_none() {
+            to_parse.push((i, fi));
         }
-        to_parse.push((i, fi));
     }
 
     let newly_parsed: Vec<(usize, String, String, TsFileExtract)> = to_parse

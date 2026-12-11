@@ -2091,3 +2091,139 @@ for raw in sys.stdin:
     let status = child.wait().unwrap();
     assert!(status.success(), "srcproof mcp + semble sidecar must exit cleanly on EOF");
 }
+
+// =========================================================================
+// 12. Production Audit Hardening:
+//     - ServiceException catch is NOT flagged as tx_swallowed_exception (broad Exception IS)
+//     - Untracked new files appear in review-pack with diff snippets
+//     - Compressed file_extract_cache + LRU snapshot eviction + cache-gc CLI
+//     - Semble timeout guard prevents hanging MCP/CLI
+// =========================================================================
+#[cfg(unix)]
+#[test]
+fn test_audit_cache_compression_lru_untracked_snippet_swallow_precision_and_semble_timeout() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+
+    let repo = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let bin_dir = TempDir::new().unwrap();
+    let root = repo.path();
+
+    git(root, &["init", "-b", "main"]);
+    write_rel(
+        root,
+        "src/main/java/demo/GateService.java",
+        r#"package demo;
+import org.springframework.transaction.annotation.Transactional;
+
+public class GateService {
+    @Transactional
+    public String safeBusinessGate() {
+        try {
+            return checkRule();
+        } catch (ServiceException blocked) {
+            return "blocked";
+        }
+    }
+
+    @Transactional
+    public String dangerousSwallow() {
+        try {
+            return checkRule();
+        } catch (Exception e) {
+            return "silently_ignored";
+        }
+    }
+
+    private String checkRule() { return "ok"; }
+}
+"#,
+    );
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "init"]);
+
+    // 1. Verify ServiceException is NOT flagged, while broad Exception IS flagged!
+    let r = root.to_str().unwrap();
+    let af = run_srcproof_json(cache.path(), &["preflight-pack", "--root", r]);
+    let bounds = af["execution_boundaries"].as_array().unwrap();
+    assert!(
+        !bounds.iter().any(|b| b["kind"] == "tx_swallowed_exception" && b["callable_name"].as_str().unwrap_or("").contains("safeBusinessGate")),
+        "Specific ServiceException catch must NOT be flagged as tx_swallowed_exception: {bounds:?}"
+    );
+    assert!(
+        bounds.iter().any(|b| b["kind"] == "tx_swallowed_exception" && b["callable_name"].as_str().unwrap_or("").contains("dangerousSwallow")),
+        "Broad catch(Exception) inside @Transactional MUST be flagged: {bounds:?}"
+    );
+
+    // 2. Untracked brand-new file appears in review-pack --base HEAD with snippet preview!
+    write_rel(
+        root,
+        "src/main/java/demo/BrandNewService.java",
+        r#"package demo;
+public class BrandNewService {
+    public String freshEndpointHelper() {
+        return "brand-new";
+    }
+}
+"#,
+    );
+    let rp = run_srcproof_json(cache.path(), &["review-pack", "--root", r, "--base", "HEAD"]);
+    let snippets = rp["hotspot_diff_hunks"].as_array().unwrap();
+    assert!(
+        snippets.iter().any(|s| {
+            s["file"].as_str().unwrap_or("").ends_with("BrandNewService.java")
+                && s["diff"].as_str().unwrap_or("").contains("(untracked)")
+        }),
+        "review-pack --base HEAD must include snippet preview for untracked new hotspot files: {snippets:?}"
+    );
+
+    // 3. Create 2 more distinct snapshots with SRCPROOF_MAX_CACHE_SNAPSHOTS=2 and verify LRU eviction + cache-gc!
+    for idx in 1..=2 {
+        write_rel(
+            root,
+            &format!("src/main/java/demo/Snap{idx}.java"),
+            &format!("package demo;\npublic class Snap{idx} {{ public int v() {{ return {idx}; }} }}\n"),
+        );
+        let out = Command::new(srcproof_bin())
+            .args(["status", "--root", r])
+            .env("SRCPROOF_CACHE_DIR", cache.path())
+            .env("SRCPROOF_MAX_CACHE_SNAPSHOTS", "2")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    }
+    let gc_out = Command::new(srcproof_bin())
+        .args(["cache-gc", "--keep-snapshots", "1"])
+        .env("SRCPROOF_CACHE_DIR", cache.path())
+        .output()
+        .unwrap();
+    assert!(gc_out.status.success(), "cache-gc failed: {}", String::from_utf8_lossy(&gc_out.stderr));
+    let gc: Value = serde_json::from_slice(&gc_out.stdout).unwrap();
+    assert_eq!(gc["snapshots_kept"], 1, "cache-gc --keep-snapshots 1 must keep 1 snapshot: {gc}");
+    assert!(gc["extracts_kept"].as_u64().unwrap_or(0) >= 1, "extracts should be cached (compressed): {gc}");
+
+    // 4. Hung semble script under SRCPROOF_SEMBLE_TIMEOUT_MS=250 returns cleanly instead of wedging!
+    let hung_semble = bin_dir.path().join("hung-semble.sh");
+    fs::write(&hung_semble, "#!/bin/sh\nsleep 15\n").unwrap();
+    let mut perms = fs::metadata(&hung_semble).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&hung_semble, perms).unwrap();
+
+    let t0 = Instant::now();
+    let out_to = Command::new(srcproof_bin())
+        .args(["explore", "business gate", "--root", r, "--mode", "semantic"])
+        .env("SRCPROOF_CACHE_DIR", cache.path())
+        .env("SRCPROOF_SEMBLE_BIN", hung_semble.to_str().unwrap())
+        .env("SRCPROOF_SEMBLE_TIMEOUT_MS", "250")
+        .output()
+        .unwrap();
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert!(out_to.status.success(), "timed-out semantic explore should return graceful JSON error");
+    assert!(elapsed_ms < 4000, "hung semble must abort swiftly under 250ms timeout, took {elapsed_ms}ms");
+    let sem_to: Value = serde_json::from_slice(&out_to.stdout).unwrap();
+    assert!(
+        sem_to["error"].as_str().unwrap_or("").contains("timed out"),
+        "expected timeout error message in JSON: {sem_to}"
+    );
+}

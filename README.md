@@ -8,7 +8,7 @@
 
 ## Highlights
 
-- **Single Native Rust Binary (`mimalloc`, pure-Rust `gix`, SQLite WAL + BLAKE3 cache):** cold-indexes ~3,800 Java files in ~1.7–2.1s; zero-graph single-file reads run in **1.9–9.5 ms** (MCP) / **7.1–12.9 ms** (CLI); warm graph MCP queries run in **15–62 ms**; cross-repo FE↔BE linking runs in **~27 ms**.
+- **Single Native Rust Binary (`mimalloc`, pure-Rust `gix`, zlib-rs compressed SQLite WAL + LRU GC + BLAKE3 cache):** cold-indexes ~3,800 Java files in **~1.5 s** (17.7× smaller compressed per-file extract cache, 10s multi-seat `busy_timeout`, automatic LRU snapshot pruning + `srcproof cache-gc`); zero-graph single-file reads run in **1.9–9.5 ms** (MCP) / **7.1–12.9 ms** (CLI); warm graph MCP queries run in **15–62 ms**; cross-repo FE↔BE linking runs in **~27 ms**.
 - **Token-Budgeted Smart Read, Historical `gix` `git_ref`, CFG Flow Map & Structural Compare (`srcproof_read`):**
   - Token-aware file outlines (`~tokens`, guards, HTTP routes).
   - Batch multi-symbol / multi-range reads (`File.java:symA,symB`, `File.java:40-60,90-110`, bare `Class.method`) under a **hard `budget_tokens` ceiling** across both Flow Map and code.
@@ -87,8 +87,9 @@ srcproof arch-facts --root . --rules-file examples/spring-boot.invariants.json -
 srcproof review-pack --root . --base HEAD~1 --head HEAD --compact
 srcproof gate --root . --stage review_signoff --tokens spt_... --compact
 
-# Cross-repo frontend <-> backend HTTP contract matching
+# Cross-repo frontend <-> backend HTTP contract matching & cache maintenance
 srcproof cross-repo --client-root ../web-app --server-root ../api-server --compact
+srcproof cache-gc --keep-snapshots 4
 ```
 
 ## Benchmarks

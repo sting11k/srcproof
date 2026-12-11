@@ -66,6 +66,7 @@ Commands:
   evidence-pack   --root <dir> [--base-ref <r>] [--head-ref <r>] [--run-verify]
   review-pack     --root <dir> [--base-ref <r>] [--head-ref <r>] [--include-slices]
   merge-pack      --root <dir> --base-ref <r> --ref-a <r> --ref-b <r> [--run-verify]
+  cache-gc        [--keep-snapshots <n>] [--purge-old-versions]
 
 Global Flags:
   --compact       Render token-budgeted LLM text format instead of JSON
@@ -138,6 +139,7 @@ fn main() {
                     | "budget_tokens"
                     | "budget"
                     | "context_lines"
+                    | "keep_snapshots"
             ) {
                 if let Ok(n) = val.parse::<u64>() {
                     let norm_k = if key == "budget" { "budget_tokens".to_string() } else { key };
@@ -210,6 +212,27 @@ fn main() {
         if let Some(Value::String(s)) = args_map.remove("symbol") {
             let list: Vec<Value> = s.split(',').filter(|x| !x.is_empty()).map(|x| json!(x)).collect();
             args_map.insert("symbols".to_string(), Value::Array(list));
+        }
+    }
+
+    if cmd == "cache-gc" {
+        let keep = args_map
+            .get("keep_snapshots")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(6) as usize;
+        let purge_old = args_map
+            .get("purge_old_versions")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        match crate::cache::SrcproofCache::open(None).and_then(|mut c| c.run_cache_gc(keep, purge_old)) {
+            Ok(data) => {
+                println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+                return;
+            }
+            Err(e) => {
+                eprintln!("Error: {e}");
+                process::exit(1);
+            }
         }
     }
 

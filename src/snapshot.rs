@@ -525,5 +525,29 @@ pub fn git_diff_snippets_for_files(
         }
     }
     flush(&mut cur_file, &mut cur_lines, &mut results);
+
+    // Fallback snippet preview for brand-new untracked hotspot files when diffing working tree
+    if head_ref.is_none() {
+        let seen: std::collections::HashSet<&str> = results.iter().map(|(f, _)| f.as_str()).collect();
+        let missing: Vec<&String> = files.iter().filter(|f| !seen.contains(f.as_str())).collect();
+        for rel in missing {
+            if let Ok(abs) = assert_inside_root(root, rel) {
+                if let Ok(content) = fs::read_to_string(&abs) {
+                    let mut preview = Vec::new();
+                    let total_lines = content.lines().count();
+                    preview.push(format!("@@ -0,0 +1,{total_lines} @@ (untracked)"));
+                    for line in content.lines().take(max_lines_per_file.saturating_sub(1)) {
+                        let clipped = if line.len() > 139 {
+                            format!("+{}...", &line[..line.floor_char_boundary(136)])
+                        } else {
+                            format!("+{line}")
+                        };
+                        preview.push(clipped);
+                    }
+                    results.push((rel.clone(), preview.join("\n")));
+                }
+            }
+        }
+    }
     results
 }

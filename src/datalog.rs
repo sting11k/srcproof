@@ -243,6 +243,10 @@ pub fn run_datalog_enrichment(graph: &mut ProjectGraph) {
     }
 
     for edge in &graph.calls {
+        // Exclude low-confidence heuristic bare-name collisions from transitive tx_swallowed_exception propagation
+        if edge.confidence == "heuristic" {
+            continue;
+        }
         if let (Some(&f), Some(&t)) = (id_to_idx.get(edge.from_id.as_str()), id_to_idx.get(edge.to_id.as_str())) {
             if f != t {
                 prog.prod_call.push((f, t));

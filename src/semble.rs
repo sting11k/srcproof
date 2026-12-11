@@ -2,12 +2,16 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::env;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct SembleHit {
@@ -42,12 +46,24 @@ struct RawSembleHit {
 static PERSISTENT_MCP_ENABLED: AtomicBool = AtomicBool::new(false);
 static SIDECAR: OnceLock<Mutex<Option<SembleMcpSidecar>>> = OnceLock::new();
 
+const DEFAULT_SEMBLE_TIMEOUT_MS: u64 = 20_000;
+const SHUTDOWN_GRACE_MS: u64 = 1_500;
+
+fn semble_timeout() -> Duration {
+    let ms = env::var("SRCPROOF_SEMBLE_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|n| n.clamp(100, 120_000))
+        .unwrap_or(DEFAULT_SEMBLE_TIMEOUT_MS);
+    Duration::from_millis(ms)
+}
+
 /// Enable the lazy persistent `semble` MCP stdio sidecar (intended for long-lived `srcproof mcp` server mode).
 pub fn enable_persistent_semble() {
     PERSISTENT_MCP_ENABLED.store(true, Ordering::Relaxed);
 }
 
-/// Cleanly close the `semble` sidecar child stdin and wait for exit so zero orphan processes remain.
+/// Cleanly close the `semble` sidecar child stdin and wait (bounded) so zero orphan or hung processes remain.
 pub fn shutdown_semble_sidecar() {
     if let Some(lock) = SIDECAR.get() {
         if let Ok(mut guard) = lock.lock() {
@@ -125,28 +141,67 @@ struct SembleMcpSidecar {
     bin: PathBuf,
     child: Child,
     stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    rx: Receiver<Option<String>>,
     next_id: u64,
+}
+
+fn kill_process_tree(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as libc::pid_t;
+        if pid > 0 {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 impl SembleMcpSidecar {
     fn spawn(bin: &Path) -> Result<Self> {
-        let mut child = Command::new(bin)
-            .stdin(Stdio::piped())
+        let mut cmd = Command::new(bin);
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn semble MCP sidecar at {}", bin.display()))?;
         let stdin = child.stdin.take().context("semble stdin missing")?;
         let stdout = child.stdout.take().context("semble stdout missing")?;
+        let (tx, rx) = mpsc::channel::<Option<String>>();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut buf = String::new();
+            loop {
+                buf.clear();
+                match reader.read_line(&mut buf) {
+                    Ok(0) | Err(_) => {
+                        let _ = tx.send(None);
+                        break;
+                    }
+                    Ok(_) => {
+                        if tx.send(Some(buf.clone())).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
         let mut sidecar = Self {
             bin: bin.to_path_buf(),
             child,
             stdin: Some(stdin),
-            stdout: BufReader::new(stdout),
+            rx,
             next_id: 1,
         };
-        sidecar.initialize()?;
+        if let Err(err) = sidecar.initialize() {
+            sidecar.shutdown();
+            return Err(err);
+        }
         Ok(sidecar)
     }
 
@@ -159,23 +214,33 @@ impl SembleMcpSidecar {
         Ok(())
     }
 
-    fn read_response_for_id(&mut self, expected_id: u64) -> Result<Value> {
-        let mut buf = String::new();
+    fn read_response_for_id(&mut self, expected_id: u64, timeout: Duration) -> Result<Value> {
+        let deadline = Instant::now() + timeout;
         for _ in 0..64 {
-            buf.clear();
-            let n = self.stdout.read_line(&mut buf)?;
-            if n == 0 {
-                bail!("semble MCP sidecar closed stdout unexpectedly");
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                bail!("semble MCP sidecar timed out after {}ms", timeout.as_millis());
             }
-            let trimmed = buf.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
-            };
-            if val.get("id").and_then(|v| v.as_u64()) == Some(expected_id) {
-                return Ok(val);
+            match self.rx.recv_timeout(rem) {
+                Ok(Some(line)) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                        continue;
+                    };
+                    if val.get("id").and_then(|v| v.as_u64()) == Some(expected_id) {
+                        return Ok(val);
+                    }
+                }
+                Ok(None) => bail!("semble MCP sidecar closed stdout unexpectedly"),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    bail!("semble MCP sidecar timed out after {}ms", timeout.as_millis());
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    bail!("semble MCP sidecar reader disconnected");
+                }
             }
         }
         bail!("semble MCP sidecar did not return response for request id {expected_id}");
@@ -197,7 +262,8 @@ impl SembleMcpSidecar {
                 }
             }
         }))?;
-        let resp = self.read_response_for_id(id)?;
+        let init_timeout = semble_timeout().min(Duration::from_millis(10_000));
+        let resp = self.read_response_for_id(id, init_timeout)?;
         if let Some(err) = resp.get("error") {
             bail!("semble MCP initialize failed: {err}");
         }
@@ -221,7 +287,7 @@ impl SembleMcpSidecar {
                 "arguments": arguments
             }
         }))?;
-        let resp = self.read_response_for_id(id)?;
+        let resp = self.read_response_for_id(id, semble_timeout())?;
         if let Some(err) = resp.get("error") {
             bail!("semble MCP error: {err}");
         }
@@ -242,7 +308,20 @@ impl SembleMcpSidecar {
 
     fn shutdown(&mut self) {
         self.stdin.take(); // Drop closes stdin -> semble exits cleanly on EOF
-        let _ = self.child.wait();
+        let deadline = Instant::now() + Duration::from_millis(SHUTDOWN_GRACE_MS);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        kill_process_tree(&mut self.child);
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => return,
+            }
+        }
     }
 }
 
@@ -258,7 +337,6 @@ fn call_sidecar(bin: &Path, tool_name: &str, arguments: Value) -> Result<Vec<Sem
         .lock()
         .map_err(|_| anyhow::anyhow!("semble sidecar mutex poisoned"))?;
 
-    // Respawn if binary path changed or sidecar not yet started
     let needs_spawn = match guard.as_ref() {
         Some(sc) => sc.bin != bin,
         None => true,
@@ -276,17 +354,71 @@ fn call_sidecar(bin: &Path, tool_name: &str, arguments: Value) -> Result<Vec<Sem
         .call_tool(tool_name, arguments.clone());
     match first_try {
         Ok(hits) => Ok(hits),
-        Err(_) => {
-            // One transparent restart if child exited or pipe broke
+        Err(first_err) => {
             if let Some(mut dead) = guard.take() {
                 dead.shutdown();
             }
+            // Do not blindly retry a timeout (would double wait time)
+            if first_err.to_string().contains("timed out") {
+                return Err(first_err);
+            }
             let mut fresh = SembleMcpSidecar::spawn(bin)?;
             let res = fresh.call_tool(tool_name, arguments);
-            *guard = Some(fresh);
+            if res.is_ok() {
+                *guard = Some(fresh);
+            } else {
+                fresh.shutdown();
+            }
             res
         }
     }
+}
+
+fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<(Vec<u8>, Vec<u8>)> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd.spawn()?;
+    let mut stdout_pipe = child.stdout.take().context("child stdout missing")?;
+    let mut stderr_pipe = child.stderr.take().context("child stderr missing")?;
+
+    let out_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let err_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(st) => break st,
+            None => {
+                if Instant::now() >= deadline {
+                    kill_process_tree(&mut child);
+                    // Detach reader threads on timeout so no lingering fd can ever wedge the caller
+                    drop(out_handle);
+                    drop(err_handle);
+                    bail!("semble CLI timed out after {}ms", timeout.as_millis());
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    if !status.success() {
+        let err_txt = String::from_utf8_lossy(&stderr);
+        bail!("semble exited with {}: {}", status, err_txt.trim());
+    }
+    Ok((stdout, stderr))
 }
 
 fn call_cli_search(
@@ -308,15 +440,9 @@ fn call_cli_search(
         cmd.arg("--content").arg(ct);
     }
     cmd.arg("--").arg(query).arg(root);
-    let out = cmd
-        .output()
-        .with_context(|| format!("failed to execute {}", bin.display()))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!("semble search exited with {}: {}", out.status, stderr.trim());
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    parse_semble_json(&stdout)
+    let (stdout, _) = run_command_with_timeout(cmd, semble_timeout())?;
+    let stdout_s = String::from_utf8_lossy(&stdout);
+    parse_semble_json(&stdout_s)
 }
 
 fn call_cli_related(
@@ -339,15 +465,9 @@ fn call_cli_related(
         cmd.arg("--content").arg(ct);
     }
     cmd.arg("--").arg(file_path).arg(line.to_string()).arg(root);
-    let out = cmd
-        .output()
-        .with_context(|| format!("failed to execute {}", bin.display()))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!("semble find-related exited with {}: {}", out.status, stderr.trim());
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    parse_semble_json(&stdout)
+    let (stdout, _) = run_command_with_timeout(cmd, semble_timeout())?;
+    let stdout_s = String::from_utf8_lossy(&stdout);
+    parse_semble_json(&stdout_s)
 }
 
 pub fn query_semble_search(
@@ -372,12 +492,16 @@ pub fn query_semble_search(
         if let Some(ct) = content {
             args["content"] = json!(ct);
         }
-        if let Ok(hits) = call_sidecar(&bin, "search", args) {
-            return Ok(SembleQueryOutput {
-                hits,
-                transport: "semble-mcp",
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-            });
+        match call_sidecar(&bin, "search", args) {
+            Ok(hits) => {
+                return Ok(SembleQueryOutput {
+                    hits,
+                    transport: "semble-mcp",
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                });
+            }
+            Err(err) if err.to_string().contains("timed out") => return Err(err),
+            Err(_) => {}
         }
     }
     let hits = call_cli_search(&bin, root, query, top_k.max(1), content)?;
@@ -412,12 +536,16 @@ pub fn query_semble_related(
         if let Some(ct) = content {
             args["content"] = json!(ct);
         }
-        if let Ok(hits) = call_sidecar(&bin, "find_related", args) {
-            return Ok(SembleQueryOutput {
-                hits,
-                transport: "semble-mcp",
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-            });
+        match call_sidecar(&bin, "find_related", args) {
+            Ok(hits) => {
+                return Ok(SembleQueryOutput {
+                    hits,
+                    transport: "semble-mcp",
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                });
+            }
+            Err(err) if err.to_string().contains("timed out") => return Err(err),
+            Err(_) => {}
         }
     }
     let hits = call_cli_related(&bin, root, file_path, line.max(1), top_k.max(1), content)?;

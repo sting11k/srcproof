@@ -205,7 +205,6 @@ fn is_broad_caught_type(caught: &str) -> bool {
             || t.contains("PersistenceException")
             || t.contains("SQLException")
             || t.contains("TransactionException")
-            || t.contains("ServiceException")
         {
             return true;
         }
@@ -2132,25 +2131,34 @@ pub fn analyze_java_files(
         return;
     }
 
-    // PASS 1: Incremental per-file blake3 extract cache + parallel Tree-sitter for missed/edited files!
+    // PASS 1: Targeted compressed per-file blake3 extract cache + parallel deserialize & Tree-sitter!
+    let needed_keys: Vec<(String, String)> = files
+        .iter()
+        .map(|fi| (fi.rel_path.clone(), fi.blob_sha.clone()))
+        .collect();
     let cached_map = cache
         .as_ref()
-        .map(|c| c.load_file_extracts("java"))
+        .map(|c| c.load_file_extracts_for("java", &needed_keys))
         .unwrap_or_default();
 
-    let mut extracts: Vec<Option<FileExtract>> = (0..files.len()).map(|_| None).collect();
+    let decoded: Vec<Option<FileExtract>> = files
+        .par_iter()
+        .map(|fi| {
+            cached_map
+                .get(&(fi.rel_path.clone(), fi.blob_sha.clone()))
+                .and_then(|raw_json| serde_json::from_str::<FileExtract>(raw_json).ok())
+        })
+        .collect();
+
+    let mut extracts: Vec<Option<FileExtract>> = decoded;
     let mut to_parse: Vec<(usize, &DiscoveredFile)> = Vec::new();
     let mut cache_hits = 0usize;
-
     for (i, fi) in files.iter().enumerate() {
-        if let Some(raw_json) = cached_map.get(&(fi.rel_path.clone(), fi.blob_sha.clone())) {
-            if let Ok(ex) = serde_json::from_str::<FileExtract>(raw_json) {
-                extracts[i] = Some(ex);
-                cache_hits += 1;
-                continue;
-            }
+        if extracts[i].is_some() {
+            cache_hits += 1;
+        } else {
+            to_parse.push((i, fi));
         }
-        to_parse.push((i, fi));
     }
 
     let newly_parsed: Vec<(usize, String, String, FileExtract)> = to_parse
